@@ -52,16 +52,24 @@ func main() {
 	// v0: Runner=nil，任务由 argus-node 领取执行（StartTask 检查 nil）
 	a := &api.API{DB: db, Bus: bus, Auth: am, DataDir: cfg.DataDir}
 	tunnels := server.NewTunnelManager(db)
-	go tunnels.Restore() // 重启后按节点表存的 SSH 凭据恢复隧道回连
 	nodeAPI := &server.NodeAPI{DB: db, Bus: bus, NodeAuth: na, Admin: am, Tunnels: tunnels,
 		Watchdog: server.NewWatchdog(db, bus)}
 	go nodeAPI.Watchdog.Run(context.Background()) // 零策略看门狗：失联任务重排/代停、到点收卷
 	h := server.NewRouter(a, bus, am, na, nodeAPI, cfg.StaticDir)
 
+	// 先绑监听再恢复隧道——顺序不能反：隧道刚建立时远端节点（一直在重试
+	// 127.0.0.1:17887）会瞬间穿透回来，此刻如果本机 7887 还没 bind，第一跳
+	// 就是 connection refused（「连本机失败」日志的来源）
+	ln, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		log.Fatalf("listen %s: %v", cfg.ListenAddr, err)
+	}
+	go tunnels.Restore() // 重启后按节点表存的 SSH 凭据恢复隧道回连
+
 	log.Printf("argus-server listening on %s (data=%s, auth=%v)",
 		cfg.ListenAddr, cfg.DataDir, cfg.Token != "")
 	openBrowser(cfg.ListenAddr)
-	log.Fatal(http.ListenAndServe(cfg.ListenAddr, h))
+	log.Fatal(http.Serve(ln, h))
 }
 
 // openLogFile 以追加方式打开日志文件；设了 off 或打不开时返回 nil（只输出

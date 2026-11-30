@@ -252,7 +252,20 @@ func (t *tunnel) accept(l net.Listener, local string) {
 
 // bridge 把远端进来的连接（已过隧道）与本地 addr 对拷。
 func (t *tunnel) bridge(remote net.Conn, local string) {
-	lc, err := net.Dial("tcp", local)
+	// 短重试兜底：server 重启窗口里旧隧道可能残存最后一跳，本机监听尚未
+	// 就绪——refused 在 1 秒内重试 3 次即可接住，不让远端第一跳白跑
+	var lc net.Conn
+	var err error
+	for i := 0; i < 3; i++ {
+		lc, err = net.Dial("tcp", local)
+		if err == nil {
+			break
+		}
+		if !strings.Contains(err.Error(), "connection refused") || i == 2 {
+			break
+		}
+		time.Sleep(400 * time.Millisecond)
+	}
 	if err != nil {
 		log.Printf("[tunnel] %s 连本机 %s 失败: %v", t.name, local, err)
 		remote.Close()
