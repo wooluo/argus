@@ -70,11 +70,11 @@ func TestPersistGraphLifecycle(t *testing.T) {
 	if err := db.QueryRow(`SELECT COUNT(*) FROM graph_anchors`).Scan(&anchorN); err != nil {
 		t.Fatal(err)
 	}
-	if nodeN != 5 {
-		t.Fatalf("应有 5 个节点（双发去重），实际 %d", nodeN)
+	if nodeN != 6 {
+		t.Fatalf("应有 6 个节点（双发去重 + goal 根），实际 %d", nodeN)
 	}
-	if edgeN != 4 {
-		t.Fatalf("应有 4 条边（1→2, 2→3, 3→4, 3→5），实际 %d", edgeN)
+	if edgeN != 5 {
+		t.Fatalf("应有 5 条边（goal→1, 1→2, 2→3, 3→4, 3→5），实际 %d", edgeN)
 	}
 	if anchorN != 3 {
 		t.Fatalf("应有 3 条锚点，实际 %d", anchorN)

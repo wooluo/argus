@@ -21,9 +21,9 @@ func TestCheckBlacklist(t *testing.T) {
 }
 
 // TestRegistryCount 全部工具注册成功（init panic / 漏注册都会在此暴露）。
-// 37 = 35 个 + record_fact / submit_intent（探索图写回）。
+// 38 = 35 个 + record_fact / submit_intent / graph_overview（探索图写回与自查）。
 func TestRegistryCount(t *testing.T) {
-	if n := len(Names()); n != 37 {
-		t.Fatalf("registered %d tools, want 37: %v", n, Names())
+	if n := len(Names()); n != 38 {
+		t.Fatalf("registered %d tools, want 38: %v", n, Names())
 	}
 }

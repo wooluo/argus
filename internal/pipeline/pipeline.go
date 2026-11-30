@@ -21,10 +21,10 @@ import (
 // Rule 授权范围规则（与 Project.scope 一致）——直接复用 scope.Rule。
 // Brief Poll 下发的任务书输入（node 侧从扩展 Poll 响应组装）。
 type Brief struct {
-	TaskID      int64  `json:"task_id"`
-	Mode        string `json:"mode"` // autonomous | staged
-	Kind        string `json:"kind"` // 任务类型预设（kinds.go）：general/osint/network/code，空=general
-	ProjectID   int64  `json:"project_id"`
+	TaskID      int64        `json:"task_id"`
+	Mode        string       `json:"mode"` // autonomous | staged
+	Kind        string       `json:"kind"` // 任务类型预设（kinds.go）：general/osint/network/code，空=general
+	ProjectID   int64        `json:"project_id"`
 	ProjectName string       `json:"project_name"`
 	Description string       `json:"description"`
 	Knowledge   string       `json:"knowledge"` // server 注入的知识库块（跨任务经验）
@@ -68,6 +68,9 @@ type Brief struct {
 	// 「累计 vs 上限」——重排续跑不吃双重预算。
 	TokenBudget      int64 `json:"token_budget"`
 	TokensSpentPrior int64 `json:"tokens_spent_prior"`
+	// ClaimToken 认领令牌（claim fence）：写回必须携带，令牌被轮换（重排/
+	// 代停）时 server 返回 409，节点停止执行——僵尸节点不覆盖接手者成果
+	ClaimToken string `json:"claim_token"`
 	// 限速参数（server 按设置页 limits.request_rate / max_concurrency 下发；
 	// nil=不限速）。
 	Limits *tools.Limits `json:"limits"`
@@ -120,19 +123,23 @@ type Result struct {
 	// Graph 探索图写回节点（record_fact/submit_intent 与发现自动建节点），
 	// server 按序落 graph_nodes/edges/anchors。本地编号 = 数组序（1 起）。
 	Graph []tools.GraphNode `json:"graph,omitempty"`
+	// GraphUpdates 已上报节点的状态修正（submit_intent 闭合方向）——新增节点
+	// 走 Graph 增量，修正走这条通道
+	GraphUpdates []tools.GraphStateUpdate `json:"graph_updates,omitempty"`
 	// FindingUpdates 自上次增量以来被更新过的发现（最新状态，尽力而为）；
 	// server 按「项目 + 名称 + 目标」更新对应条目。
 	FindingUpdates []Finding `json:"finding_updates,omitempty"`
 	// Reported 经 progress 增量**已被 server 确认**的条数（findings/assets/logs/
-	// traffic/knowledge/graph）——最终 ReportResult 只需发 [Reported.X:] 之后的增量，
+	// traffic/knowledge/graph/graph_updates）——最终 ReportResult 只需发 [Reported.X:] 之后的增量，
 	// 避免全量双写；未经确认的条目自然落在其中，随最终结果送达。
 	Reported struct {
-		Findings  int `json:"findings"`
-		Assets    int `json:"assets"`
-		Logs      int `json:"logs"`
-		Traffic   int `json:"traffic"`
-		Knowledge int `json:"knowledge"`
-		Graph     int `json:"graph"`
+		Findings     int `json:"findings"`
+		Assets       int `json:"assets"`
+		Logs         int `json:"logs"`
+		Traffic      int `json:"traffic"`
+		Knowledge    int `json:"knowledge"`
+		Graph        int `json:"graph"`
+		GraphUpdates int `json:"graph_updates"`
 	} `json:"reported"`
 }
 
@@ -151,25 +158,27 @@ type TrafficItem struct {
 // 进度）。游标以 server 确认为准——onFlush 返回 error 即视为未送达，下个周期
 // 重发；任务收尾时未经确认的条目随最终结果一并回传，不丢发现。
 type memReporter struct {
-	mu        sync.Mutex
-	res       *Result
-	sentF     int // 已经 server 确认（onFlush 返回 nil）的条数
-	sentA     int
-	sentL     int
-	sentT     int
-	sentK     int
-	sentG     int
-	inflight  bool                                       // 有尚未确认的增量
-	lastFlush time.Time                                  // 上次成功上报时刻（节流基准）
-	onFlush   func(context.Context, Brief, Result) error // 可选：只带未确认条目
-	stop      chan struct{}
-	done      chan struct{}
-	stopOnce  sync.Once
-	brief     Brief
-	knowledge []knowledgeEntry // 会话内知识（SaveKnowledge 入此，供 SearchKnowledge）
-	kSeq      int
-	dirtyIDs  []int64 // 被更新过、尚未随增量上报的发现（本地编号）
-	dirtySet  map[int64]bool
+	mu           sync.Mutex
+	res          *Result
+	sentF        int // 已经 server 确认（onFlush 返回 nil）的条数
+	sentA        int
+	sentL        int
+	sentT        int
+	sentK        int
+	sentG        int
+	graphUpdates []tools.GraphStateUpdate                   // 已上报节点的状态修正
+	sentGU       int                                        // 探索图状态修正游标
+	inflight     bool                                       // 有尚未确认的增量
+	lastFlush    time.Time                                  // 上次成功上报时刻（节流基准）
+	onFlush      func(context.Context, Brief, Result) error // 可选：只带未确认条目
+	stop         chan struct{}
+	done         chan struct{}
+	stopOnce     sync.Once
+	brief        Brief
+	knowledge    []knowledgeEntry // 会话内知识（SaveKnowledge 入此，供 SearchKnowledge）
+	kSeq         int
+	dirtyIDs     []int64 // 被更新过、尚未随增量上报的发现（本地编号）
+	dirtySet     map[int64]bool
 }
 
 const (
@@ -237,6 +246,7 @@ func (m *memReporter) flush(ctx context.Context) {
 		Traffic:        m.res.Traffic[m.sentT:],
 		Knowledge:      m.res.Knowledge[m.sentK:],
 		Graph:          m.res.Graph[m.sentG:],
+		GraphUpdates:   m.res.GraphUpdates[m.sentGU:],
 		FindingUpdates: m.updatedLocked(),
 	}
 	m.mu.Unlock()
@@ -251,10 +261,12 @@ func (m *memReporter) flush(ctx context.Context) {
 	m.sentT += len(inc.Traffic)
 	m.sentK += len(inc.Knowledge)
 	m.sentG += len(inc.Graph)
+	m.sentGU += len(inc.GraphUpdates)
 	// 上报期间又有新增 → 仍待发
 	m.inflight = m.sentF != len(m.res.Findings) || m.sentA != len(m.res.Assets) ||
 		m.sentL != len(m.res.Logs) || m.sentT != len(m.res.Traffic) ||
-		m.sentK != len(m.res.Knowledge) || m.sentG != len(m.res.Graph)
+		m.sentK != len(m.res.Knowledge) || m.sentG != len(m.res.Graph) ||
+		m.sentGU != len(m.res.GraphUpdates)
 	m.mu.Unlock()
 }
 
@@ -370,6 +382,24 @@ func (m *memReporter) AddGraphNode(_ context.Context, n tools.GraphNode) (int64,
 	m.res.Graph = append(m.res.Graph, n)
 	m.flushLocked()
 	return n.Seq, nil
+}
+
+// updateGraphNodeState 修正已有意图的状态（submit_intent 闭合方向）：已上报
+// 过的节点走修正通道随下批增量同步 server；未上报的直接改内存（随正常增量
+// 首发带上）。
+func (m *memReporter) updateGraphNodeState(_ context.Context, id int64, state string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if id < 1 || int(id) > len(m.res.Graph) {
+		return fmt.Errorf("探索图节点 #%d 不存在", id)
+	}
+	node := &m.res.Graph[id-1]
+	if node.Seq <= int64(m.sentG) {
+		m.graphUpdates = append(m.graphUpdates, tools.GraphStateUpdate{Seq: node.Seq, State: state})
+	}
+	node.State = state
+	m.flushLocked()
+	return nil
 }
 
 // UpdateFinding 更新已有发现。patch 键：status / detail / evidence / poc（覆盖）、

@@ -57,6 +57,15 @@ func makeFinishReviewer(b Brief, rep *memReporter, client *llm.Client) func(cont
 		if reviews >= maxFinishReviews {
 			return ""
 		}
+		// 0-open-intent 收工闸（ARTEX 引擎循环语义）：探索图上还有未闭合方向
+		// 时不进入 LLM 审查、直接打回——方向要么闭合（done/blocked 带理由）
+		// 要么补事实说明进展。图的判定比文本审查硬：这是引擎级的收工条件
+		if open := openIntents(rep); len(open) > 0 {
+			reviews++
+			rep.Log(ctx, "system", "verify", fmt.Sprintf(
+				"🔍 收工前审查：探索图还有 %d 个未闭合方向，暂不允许收工", len(open)))
+			return graphGateNudge(open)
+		}
 		out, err := client.ChatText(ctx, blindspotSystem, reviewPrompt(b, rep, finalText, digest), 0.1)
 		if err != nil {
 			rep.Log(ctx, "system", "verify", "🔍 收工前审查：审查员调用失败（不影响任务）: "+err.Error())
@@ -70,6 +79,34 @@ func makeFinishReviewer(b Brief, rep *memReporter, client *llm.Client) func(cont
 		reviews++
 		return blindspotNudge(spots)
 	}
+}
+
+// openIntents 探索图上未闭合的意图（0-open-intent 收工闸的数据源）。
+func openIntents(rep *memReporter) []tools.GraphNode {
+	var out []tools.GraphNode
+	for _, g := range rep.snapshot().Graph {
+		if g.Kind == "intent" && (g.State == "open" || g.State == "") {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+// graphGateNudge 未闭合方向的打回消息：逐个闭合或补事实，附清单。
+func graphGateNudge(open []tools.GraphNode) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "⛔ 探索图上还有 %d 个未闭合的探索方向，收工条件未满足。逐个处理：\n", len(open))
+	for i, g := range open {
+		if i >= 6 {
+			fmt.Fprintf(&sb, "- …另有 %d 个（graph_overview 查看全部）\n", len(open)-6)
+			break
+		}
+		fmt.Fprintf(&sb, "- #%d（%s）\n", g.Seq, tools.ClipRunes(g.Text, 70))
+	}
+	sb.WriteString("处理方式：完成/走不通的用 submit_intent(node_id, status=done/blocked) 闭合" +
+		"（text 写结论或走不通的原因）；有实质进展但没走完的，先 record_fact 补上观察再闭合。" +
+		"全部闭合后重新输出最终报告。")
+	return sb.String()
 }
 
 // reviewPrompt 给审查员看的数据：范围与要求、情报、资产与发现、工具使用分布、

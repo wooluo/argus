@@ -138,6 +138,9 @@ var alters = []string{
 	// 跨重排累计的 token 消耗（prompt+completion）：tasks.tokens 只记最近一段
 	// 运行，看门狗重排后预算判定需要「本任务累计」口径
 	`ALTER TABLE tasks ADD COLUMN tokens_spent INTEGER NOT NULL DEFAULT 0`,
+	// claim fence 认领令牌：Poll 认领时签发，节点写回必须携带——看门狗重排/
+	// 代停后换新令牌，僵尸节点的迟到写回被拒（ARTEX intent claim fence 语义）
+	`ALTER TABLE tasks ADD COLUMN claim_token TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE nodes ADD COLUMN host TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE nodes ADD COLUMN last_deploy TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE nodes ADD COLUMN tunnel_ssh TEXT NOT NULL DEFAULT ''`,

@@ -56,6 +56,15 @@ func Run(ctx context.Context, b Brief, onFlush func(Result) error) *Result {
 		}
 		tc.Extra["knowledge_fetch"] = b.KnowledgeFetch
 	}
+	// 探索图读/改通道（graph_overview 与 submit_intent 状态更新用）：
+	// snapshot 供模型自查与收工闸读图，state_update 闭合方向
+	if tc.Extra == nil {
+		tc.Extra = map[string]any{}
+	}
+	tc.Extra["graph_snapshot"] = func() []tools.GraphNode { return rep.snapshot().Graph }
+	tc.Extra["graph_state_update"] = func(id int64, state string) error {
+		return rep.updateGraphNodeState(context.Background(), id, state)
+	}
 	// HITL 审批门：名单 + 门实现注入 Extra（agent executeOne 执行前检查）
 	if len(b.ApprovalsRequire) > 0 || b.ApprovalGate != nil {
 		if tc.Extra == nil {
@@ -109,6 +118,7 @@ func Run(ctx context.Context, b Brief, onFlush func(Result) error) *Result {
 	res.Reported.Findings, res.Reported.Assets = rep.sentF, rep.sentA
 	res.Reported.Logs, res.Reported.Traffic = rep.sentL, rep.sentT
 	res.Reported.Knowledge, res.Reported.Graph = rep.sentK, rep.sentG
+	res.Reported.GraphUpdates = rep.sentGU
 	rep.mu.Unlock()
 	// 自我迭代：任务完成后自动复盘（尽力而为，失败不影响结果）
 	reflectAfterRun(ctx, b, res, rep, rc.aux)

@@ -162,9 +162,11 @@ func (w *Watchdog) abandon(id, retries int64, expired bool, why string) (string,
 		msg = fmt.Sprintf("%s%s：已重新排队（第 %d/%d 次），接手的节点将携带已得成果续测",
 			watchdogMark, why, retries+1, maxRequeues)
 		// continue_from 指向自身：Poll 下发本任务已得的漏洞与资产摘要；阶段进度
-		// 清零，新一轮从侦察重新投影
+		// 清零，新一轮从侦察重新投影。认领令牌轮换——旧节点的迟到写回被
+		// claim fence 409 拒绝，不会覆盖接手节点的成果
 		res, err = w.DB.Exec(`UPDATE tasks SET status='pending', node_id=0, assigned_at=NULL,
-			retries=retries+1, continue_from=id, current_stage='', stages_done='[]', message=?
+			retries=retries+1, continue_from=id, current_stage='', stages_done='[]',
+			claim_token=hex(randomblob(16)), message=?
 			WHERE id=? AND status='assigned'`, msg, id)
 	} else {
 		if expired {

@@ -121,16 +121,18 @@ func pollAndRun() bool {
 	elapsed := time.Since(start).Seconds()
 
 	payload := map[string]any{
-		"task_id": p.Task.TaskID,
-		"status":  res.Status,
-		"message": fmt.Sprintf("%s（node %s, %.1fs）", res.Message, nodeName, elapsed),
+		"task_id":     p.Task.TaskID,
+		"claim_token": p.ClaimToken,
+		"status":      res.Status,
+		"message":     fmt.Sprintf("%s（node %s, %.1fs）", res.Message, nodeName, elapsed),
 		// 只发 progress 未被 server 确认过的增量（已确认部分全量重发会造成双写重复）
-		"findings":  res.Findings[minInt(res.Reported.Findings, len(res.Findings)):],
-		"assets":    res.Assets[minInt(res.Reported.Assets, len(res.Assets)):],
-		"logs":      res.Logs[minInt(res.Reported.Logs, len(res.Logs)):],
-		"traffic":   res.Traffic[minInt(res.Reported.Traffic, len(res.Traffic)):],
-		"knowledge": res.Knowledge[minInt(res.Reported.Knowledge, len(res.Knowledge)):],
-		"graph":     res.Graph[minInt(res.Reported.Graph, len(res.Graph)):],
+		"findings":      res.Findings[minInt(res.Reported.Findings, len(res.Findings)):],
+		"assets":        res.Assets[minInt(res.Reported.Assets, len(res.Assets)):],
+		"logs":          res.Logs[minInt(res.Reported.Logs, len(res.Logs)):],
+		"traffic":       res.Traffic[minInt(res.Reported.Traffic, len(res.Traffic)):],
+		"knowledge":     res.Knowledge[minInt(res.Reported.Knowledge, len(res.Knowledge)):],
+		"graph":         res.Graph[minInt(res.Reported.Graph, len(res.Graph)):],
+		"graph_updates": res.GraphUpdates[minInt(res.Reported.GraphUpdates, len(res.GraphUpdates)):],
 		// 发现全量对账：server 按「项目 + 名称 + 目标」插入或更新，运行中被标记的
 		//「确认 / 误报」与补充的利用链步骤以任务结束时的最终状态为准（幂等，重发无副作用）
 		"finding_upserts": res.Findings,
@@ -151,6 +153,10 @@ func pollAndRun() bool {
 		switch {
 		case err == nil && c == 200:
 			log.Printf("task %d %s in %.1fs", p.Task.TaskID, res.Status, elapsed)
+		case c == 409:
+			// claim lost：任务已被重排/代停——本节点的成果已被接手节点的
+			// 成果取代（或保留在库里），放弃重试不覆盖
+			log.Printf("task %d result rejected (claim lost), giving up", p.Task.TaskID)
 		case attempt >= resultRetries:
 			log.Printf("task %d report result FAILED after %d attempts: %v (code=%d)",
 				p.Task.TaskID, attempt, err, c)

@@ -87,6 +87,13 @@ type GraphNode struct {
 	Seq int64 `json:"seq,omitempty"`
 }
 
+// GraphStateUpdate 已上报节点的状态修正（submit_intent 闭合方向后随增量同步
+// server，探索图页面与引擎状态一致）。
+type GraphStateUpdate struct {
+	Seq   int64  `json:"seq"`
+	State string `json:"state"`
+}
+
 const (
 	KnowledgeScopeProject = "project"
 	KnowledgeScopeGlobal  = "global"

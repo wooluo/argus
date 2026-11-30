@@ -62,6 +62,7 @@ type pollTask struct {
 		Max   int64 `json:"max_tokens"`
 		Spent int64 `json:"spent"`
 	} `json:"token_budget"`
+	ClaimToken string `json:"claim_token"` // 认领令牌：写回必须携带（claim fence）
 	// 分层用脑：按角色的模型配置（设置页「模型分工」）；没分工的角色不出现
 	Models map[string]struct {
 		BaseURL string `json:"base_url"`
@@ -111,6 +112,7 @@ func (p *pollTask) buildBrief() pipeline.Brief {
 	b.TimeLimitSeconds = p.TimeBudget.LimitSeconds
 	b.TokenBudget = p.TokenBudget.Max
 	b.TokensSpentPrior = p.TokenBudget.Spent
+	b.ClaimToken = p.ClaimToken
 	// 分层用脑：分工给「主循环」的模型覆盖主配置，另两类各自下发
 	roleCfg := func(role string) llm.Config {
 		c, ok := p.Models[role]
@@ -150,18 +152,27 @@ func execTask(p *pollTask) *pipeline.Result {
 	// 后才推进游标、失败下个周期重发）——这里只管发并如实返回成败
 	onFlush := func(inc pipeline.Result) error {
 		payload := map[string]any{
-			"task_id":   brief.TaskID,
-			"findings":  inc.Findings,
-			"assets":    inc.Assets,
-			"logs":      inc.Logs,
-			"traffic":   inc.Traffic,
-			"knowledge": inc.Knowledge,
+			"task_id":     brief.TaskID,
+			"claim_token": brief.ClaimToken,
+			"findings":    inc.Findings,
+			"assets":      inc.Assets,
+			"logs":        inc.Logs,
+			"traffic":     inc.Traffic,
+			"knowledge":   inc.Knowledge,
 			// 探索图写回（record_fact/submit_intent 与发现自动建节点；seq 跨批对齐）
-			"graph": inc.Graph,
+			"graph":         inc.Graph,
+			"graph_updates": inc.GraphUpdates,
 			// 运行中被改过状态、补充过步骤或说明的发现（尽力而为；收尾有全量对账兜底）
 			"finding_updates": inc.FindingUpdates,
 		}
 		code, _, err := call("POST", "/api/nodes/progress", payload)
+		if code == 409 {
+			// claim lost：任务已被看门狗重排或代停——取消本节点执行，继续跑
+			// 只会做无用功（成果写不进 server，最终 result 也会被拒）
+			log.Printf("task %d progress rejected (claim lost), cancelling execution", brief.TaskID)
+			cancelExec()
+			return fmt.Errorf("claim lost (code=409)")
+		}
 		if err != nil || code != 200 {
 			log.Printf("progress flush deferred (code=%d err=%v)", code, err)
 			return fmt.Errorf("code=%d err=%v", code, err)

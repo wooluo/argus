@@ -1,7 +1,9 @@
 package server
 
 import (
+	crand "crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -275,6 +277,10 @@ func (n *NodeAPI) Poll(w http.ResponseWriter, r *http.Request) {
 		jout(w, 200, map[string]any{"task": nil})
 		return
 	}
+	// claim fence：认领即签发一次性令牌——节点写回（progress/result）必须携带，
+	// 看门狗重排/代停后令牌轮换，僵尸节点的迟到写回被 409 拒绝
+	claimToken := newClaimToken()
+	_, _ = n.DB.Exec(`UPDATE tasks SET claim_token=? WHERE id=?`, claimToken, taskID)
 	var t store.Task
 	var finishedAt, assignedAt sql.NullString
 	err = n.DB.QueryRow(`SELECT id,project_id,name,status,mode,kind,current_stage,tokens,message,node_id,created_at,finished_at,assigned_at FROM tasks WHERE id=?`, taskID).
@@ -393,8 +399,24 @@ func (n *NodeAPI) Poll(w http.ResponseWriter, r *http.Request) {
 			"remaining_seconds": remaining, "limit_seconds": limit},
 		"token_budget": map[string]any{
 			"max_tokens": int64(maxTokens), "spent": tokensSpent},
-		"models": models,
+		"claim_token": claimToken,
+		"models":      models,
 	})
+}
+
+// newClaimToken 认领令牌（128-bit 随机 hex）。
+func newClaimToken() string {
+	var b [16]byte
+	_, _ = crand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+// verifyClaim claim fence 校验：任务的认领令牌非空且与请求携带的不一致 →
+// 本节点已失去认领（重排/代停），拒绝写入。空令牌 = 升级前的老任务，放行。
+func (n *NodeAPI) verifyClaim(taskID int64, token string) bool {
+	var stored string
+	_ = n.DB.QueryRow(`SELECT claim_token FROM tasks WHERE id=?`, taskID).Scan(&stored)
+	return stored == "" || stored == token
 }
 
 // limitBool 读 settings.limits 里的布尔项（缺省取 def）。
@@ -761,14 +783,21 @@ func (n *NodeAPI) ReportResult(w http.ResponseWriter, r *http.Request) {
 		FindingUpdates json.RawMessage `json:"finding_updates"`
 		FindingUpserts json.RawMessage `json:"finding_upserts"`
 		// 探索图写回（record_fact/submit_intent 与发现自动建节点）
-		Graph json.RawMessage `json:"graph"`
+		Graph        json.RawMessage `json:"graph"`
+		GraphUpdates json.RawMessage `json:"graph_updates"` // 探索图状态修正
+		ClaimToken   string          `json:"claim_token"`   // 认领令牌（claim fence）
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.TaskID == 0 {
 		jerr(w, 422, "task_id required")
 		return
 	}
+	// claim fence：令牌不匹配 = 已失去认领，拒绝写入（409，节点立即放弃重试）
+	if !n.verifyClaim(req.TaskID, req.ClaimToken) {
+		jerr(w, 409, "claim lost: task requeued or stopped by watchdog")
+		return
+	}
 	if err := n.persistNodeBatch(req.TaskID, req.Findings, req.Assets, req.Logs, req.Traffic,
-		req.Knowledge, req.FindingUpdates, req.FindingUpserts, req.Graph); err != nil {
+		req.Knowledge, req.FindingUpdates, req.FindingUpserts, req.Graph, req.GraphUpdates); err != nil {
 		jerr(w, 500, err.Error())
 		return
 	}
@@ -821,6 +850,10 @@ func (n *NodeAPI) ReportResult(w http.ResponseWriter, r *http.Request) {
 		jerr(w, 500, err.Error())
 		return
 	}
+	// 任务完成：探索图的 goal 根节点闭合（persistGraph 首次写回时幂等创建）
+	if status == "done" {
+		_, _ = n.DB.Exec(`UPDATE graph_nodes SET state='done' WHERE task_id=? AND kind='goal' AND state='open'`, req.TaskID)
+	}
 	intel.Discard(req.TaskID) // 任务结束丢弃未消费的运行中情报
 	if n.Watchdog != nil {
 		n.Watchdog.Forget(req.TaskID) // 执行心跳表不留已完成任务
@@ -831,7 +864,7 @@ func (n *NodeAPI) ReportResult(w http.ResponseWriter, r *http.Request) {
 
 // NodeBatch: Progress / ReportResult 共用的批量落库。
 func (n *NodeAPI) persistNodeBatch(taskID int64, findings, assets, logs, traffic, knowledge,
-	findingUpdates, findingUpserts, graph any) error {
+	findingUpdates, findingUpserts, graph, graphUpdates any) error {
 	// 各参数为匿名结构切片，走 JSON 重编码最省事
 	buf, _ := json.Marshal(map[string]any{
 		"findings": findings, "assets": assets, "logs": logs, "traffic": traffic,
@@ -860,8 +893,9 @@ func (n *NodeAPI) persistNodeBatch(taskID int64, findings, assets, logs, traffic
 			ResponseSnippet string `json:"response_snippet"`
 			SourceTool      string `json:"source_tool"`
 		} `json:"traffic"`
-		Knowledge []api.KnowledgeIn `json:"knowledge"`
-		Graph     []tools.GraphNode `json:"graph"`
+		Knowledge    []api.KnowledgeIn        `json:"knowledge"`
+		Graph        []tools.GraphNode        `json:"graph"`
+		GraphUpdates []tools.GraphStateUpdate `json:"graph_updates"`
 	}
 	_ = json.Unmarshal(buf, &req)
 	var projectID int64
@@ -919,6 +953,16 @@ func (n *NodeAPI) persistNodeBatch(taskID int64, findings, assets, logs, traffic
 			return err
 		}
 	}
+	// 探索图状态修正（submit_intent 闭合方向）：幂等，双发窗口安全
+	for _, u := range req.GraphUpdates {
+		if u.Seq <= 0 || u.State == "" {
+			continue
+		}
+		if _, err := n.DB.Exec(`UPDATE graph_nodes SET state=? WHERE task_id=? AND seq=?`,
+			u.State, taskID, u.Seq); err != nil {
+			return err
+		}
+	}
 	stages := make([]string, len(req.Logs))
 	for i, l := range req.Logs {
 		stages[i] = l.Stage
@@ -933,11 +977,34 @@ func (n *NodeAPI) persistNodeBatch(taskID int64, findings, assets, logs, traffic
 // 类型」定：intent←spawns（父开启子方向）、intent 父→fact 为 yields、intent
 // 父→finding 为 proves，其余 derived_from。锚点资产解析不到时 asset_id=0、原文留档。
 func (n *NodeAPI) persistGraph(taskID, projectID int64, nodes []tools.GraphNode) error {
+	// goal 根节点（幂等）：ARTEX 引擎语义 goal -spawns-> intent。没有 parent
+	// 的节点挂到 goal 下，探索图始终是自根可达的一棵树，不出现孤儿孤岛
+	goalID := int64(0)
+	err := n.DB.QueryRow(`SELECT id FROM graph_nodes WHERE task_id=? AND kind='goal'`,
+		taskID).Scan(&goalID)
+	if errors.Is(err, sql.ErrNoRows) {
+		var goalText string
+		_ = n.DB.QueryRow(`SELECT COALESCE(name,'') FROM tasks WHERE id=?`, taskID).Scan(&goalText)
+		if goalText == "" {
+			goalText = "任务目标"
+		}
+		payload, _ := json.Marshal(map[string]any{"text": goalText})
+		gres, gerr := n.DB.Exec(`INSERT INTO graph_nodes(project_id,task_id,seq,kind,payload,state,origin)
+			VALUES(?,?,-1,'goal',?,'open','system')`, projectID, taskID, string(payload))
+		if gerr != nil {
+			return gerr
+		}
+		goalID, _ = gres.LastInsertId()
+	} else if err != nil {
+		return err
+	}
+
 	type nodeKindSeq struct {
 		id   int64
 		kind string
 	}
 	bySeq := map[int64]nodeKindSeq{}
+	linked := map[int64]bool{} // 已有 ≥1 条上游边的节点（孤儿稍后挂 goal）
 	for _, g := range nodes {
 		if g.Seq <= 0 {
 			continue
@@ -999,11 +1066,25 @@ func (n *NodeAPI) persistGraph(taskID, projectID int64, nodes []tools.GraphNode)
 			if parent.id == child.id {
 				continue
 			}
+			linked[child.id] = true
 			if _, err := n.DB.Exec(`INSERT OR IGNORE INTO graph_edges(project_id,task_id,from_id,rel,to_id)
 				VALUES(?,?,?,?,?)`, projectID, taskID, parent.id, edgeRel(parent.kind, child.kind), child.id); err != nil {
 				return err
 			}
 		}
+	}
+	// 孤儿挂 goal：本批没有任何上游边的节点从 goal 生出（rel 由 edgeRel 按
+	// goal 父类型定：intent=spawns，其余 derived_from）
+	for _, g := range nodes {
+		child, ok := bySeq[g.Seq]
+		if !ok || linked[child.id] {
+			continue
+		}
+		if _, err := n.DB.Exec(`INSERT OR IGNORE INTO graph_edges(project_id,task_id,from_id,rel,to_id)
+			VALUES(?,?,?,?,?)`, projectID, taskID, goalID, edgeRel("goal", child.kind), child.id); err != nil {
+			return err
+		}
+		linked[child.id] = true
 	}
 	return nil
 }
@@ -1156,7 +1237,8 @@ func (n *NodeAPI) advanceStage(taskID int64, stages []string) {
 // Progress: POST /api/nodes/progress — 节点执行中增量上报（长任务进度可见）。
 func (n *NodeAPI) Progress(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		TaskID int64 `json:"task_id"`
+		TaskID     int64  `json:"task_id"`
+		ClaimToken string `json:"claim_token"` // 认领令牌（claim fence）
 		// 原样透传：persistNodeBatch 统一解码（含 status 与 steps——接口自己的
 		// 匿名结构曾缺这两个字段，转发时被丢掉）
 		Findings json.RawMessage `json:"findings"`
@@ -1181,14 +1263,20 @@ func (n *NodeAPI) Progress(w http.ResponseWriter, r *http.Request) {
 		Knowledge      []api.KnowledgeIn `json:"knowledge"`
 		FindingUpdates json.RawMessage   `json:"finding_updates"` // 运行中被更新过的发现
 		Graph          json.RawMessage   `json:"graph"`           // 探索图写回
+		GraphUpdates   json.RawMessage   `json:"graph_updates"`   // 探索图状态修正
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.TaskID == 0 {
 		jerr(w, 422, "task_id required")
 		return
 	}
+	// claim fence：令牌不匹配 = 已失去认领（重排/代停），拒绝写入
+	if !n.verifyClaim(req.TaskID, req.ClaimToken) {
+		jerr(w, 409, "claim lost: task requeued or stopped by watchdog")
+		return
+	}
 	// 进度上报不做全量对账：finding_upserts 留空（仅最终结果携带）
 	if err := n.persistNodeBatch(req.TaskID, req.Findings, req.Assets, req.Logs, req.Traffic,
-		req.Knowledge, req.FindingUpdates, nil, req.Graph); err != nil {
+		req.Knowledge, req.FindingUpdates, nil, req.Graph, req.GraphUpdates); err != nil {
 		jerr(w, 500, err.Error())
 		return
 	}
