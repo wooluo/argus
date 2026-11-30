@@ -411,12 +411,26 @@ func newClaimToken() string {
 	return hex.EncodeToString(b[:])
 }
 
-// verifyClaim claim fence 校验：任务的认领令牌非空且与请求携带的不一致 →
-// 本节点已失去认领（重排/代停），拒绝写入。空令牌 = 升级前的老任务，放行。
+// verifyClaim claim fence 校验（迁移安全语义）：
+//   - 任务无令牌（围栏前认领的老任务）→ 放行
+//   - 令牌一致 → 放行
+//   - 请求不带令牌（旧版节点二进制）→ 放行但告警——围栏对它暂时无效，
+//     提示尽快升级节点；升级后该分支自然消失
+//   - 带了令牌但不一致（僵尸节点：任务已被重排/代停给接手者）→ 拒绝 409
+//
+// 「带了错误令牌」才是围栏要防的场景——空令牌只说明节点还在跑旧协议。
 func (n *NodeAPI) verifyClaim(taskID int64, token string) bool {
 	var stored string
 	_ = n.DB.QueryRow(`SELECT claim_token FROM tasks WHERE id=?`, taskID).Scan(&stored)
-	return stored == "" || stored == token
+	switch {
+	case stored == "" || stored == token:
+		return true
+	case token == "":
+		log.Printf("[claim] task %d 写回未携带认领令牌——节点为旧版协议（围栏无效），请升级节点二进制", taskID)
+		return true
+	default:
+		return false
+	}
 }
 
 // limitBool 读 settings.limits 里的布尔项（缺省取 def）。

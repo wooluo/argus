@@ -101,6 +101,17 @@ func TestGraphGoalRootAndClaimFence(t *testing.T) {
 	if zombieN != 0 {
 		t.Fatalf("僵尸写回不应落库")
 	}
+	// 空令牌（旧版节点协议）→ 放行但不落 goal 之外的数据照常入库
+	if code := result(`{"task_id":1,"claim_token":"","status":"running","logs":[{"stage":"hunt","tool":"http_fetch","content":"GET /"}]}`); code != 200 {
+		t.Fatalf("空令牌（旧节点）应放行，得到 %d", code)
+	}
+	var logsN int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM agent_logs WHERE task_id=1`).Scan(&logsN); err != nil {
+		t.Fatal(err)
+	}
+	if logsN != 1 {
+		t.Fatalf("旧节点写回应正常落库，实际 %d 条", logsN)
+	}
 	// 正确令牌 → 200，goal 闭合
 	if code := result(`{"task_id":1,"claim_token":"tok-1","status":"done","tokens":{"prompt":1,"completion":1}}`); code != 200 {
 		t.Fatalf("正确令牌应 200，得到 %d", code)
