@@ -2,23 +2,28 @@ package tools
 
 // throttle.go: 自研 HTTP 工具的任务级限速 + 拦截识别。
 //
-// 以前设置页的 request_rate / max_concurrency 只是展示，没有任何代码读它；
-// 退避只存在于 dir_brute 一个工具里（Pacer），WAF 提示只在 http_fetch 里有
-// 一段关键词匹配。这里并成一层：所有自研 HTTP 工具都经 Context.DoRequest
-// 发请求——限速 → 识别拦截 → 记账降速，工具结果和 agent 提醒都从这里取。
+// 所有自研 HTTP 工具都经 Context.DoRequest 发请求——限速 → 识别拦截 →
+// 记账降速，工具结果和 agent 提醒都从这里取。
+//
+// v2（ARTEX noise governor 语义，原创实现）：按 host 分桶治理——每个目标
+// 独立的速率/并发/退避状态，一个站被 WAF 拦不影响其它站的节奏。桶内仍是
+// AIMD（拦截减半、连续 20 次正常加倍恢复），429 限流按更重系数退避，等待
+// 时长带 ±20% jitter 避免多工具节拍同步。request_rate / max_concurrency
+// 的语义随之为「每目标」——压测一个站的速度上限不变，多目标并行吞吐更高。
 
 import (
 	"context"
+	"math/rand"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 )
 
-// Limits 任务级限速参数（server 按设置页 limits 下发）。
+// Limits 任务级限速参数（server 按设置页 limits 下发；语义为每目标）。
 type Limits struct {
-	RequestRate    float64 `json:"request_rate"`    // 每秒请求数；<=0 取默认
-	MaxConcurrency int     `json:"max_concurrency"` // 同时在途的请求数；<=0 取默认
+	RequestRate    float64 `json:"request_rate"`    // 每秒请求数（每目标）；<=0 取默认
+	MaxConcurrency int     `json:"max_concurrency"` // 同时在途的请求数（每目标）；<=0 取默认
 }
 
 // 缺省值与设置页 limits 的默认值一致。
@@ -37,45 +42,67 @@ func (l Limits) withDefaults() Limits {
 	return l
 }
 
-// Throttle 任务级限速器：并发上限 + 令牌间隔，外加 AIMD——收到拦截信号速率
-// 减半（最低 1/8），连续 20 次正常请求后加倍恢复（借 TCP 拥塞控制）。
+// Throttle 按 host 分桶的限速器：桶内并发上限 + 令牌间隔 + AIMD。
 type Throttle struct {
-	sem      chan struct{}
-	interval time.Duration
+	cfg     Limits
+	mu      sync.Mutex
+	buckets map[string]*hostBucket
+}
 
+// hostBucket 单个目标的治理状态。
+type hostBucket struct {
 	mu       sync.Mutex
-	next     time.Time // 下一个可发送时刻
-	factor   float64   // 当前速率系数，1 = 全速
+	sem      chan struct{} // 在途上限
+	interval time.Duration // factor=1 时的令牌间隔
+	next     time.Time     // 下一个可发送时刻
+	factor   float64       // 速率系数，1 = 全速
 	okStreak int
 }
 
 func NewThrottle(l Limits) *Throttle {
-	l = l.withDefaults()
-	return &Throttle{
-		sem:      make(chan struct{}, l.MaxConcurrency),
-		interval: time.Duration(float64(time.Second) / l.RequestRate),
-		factor:   1,
-	}
+	return &Throttle{cfg: l.withDefaults(), buckets: map[string]*hostBucket{}}
 }
 
-// Acquire 取一个发送名额：先限并发，再限速率。返回的释放函数在响应体关闭时
-// 由 DoRequest 调用；请求失败时 DoRequest 自己释放。
-func (t *Throttle) Acquire(ctx context.Context) (func(), error) {
+// bucket 取目标桶（不存在则建）。
+func (t *Throttle) bucket(host string) *hostBucket {
+	if host == "" {
+		host = "default"
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if b := t.buckets[host]; b != nil {
+		return b
+	}
+	b := &hostBucket{
+		sem:      make(chan struct{}, t.cfg.MaxConcurrency),
+		interval: time.Duration(float64(time.Second) / t.cfg.RequestRate),
+		factor:   1,
+	}
+	t.buckets[host] = b
+	return b
+}
+
+// Acquire 取一个发送名额（目标维度）：先限在途，再限速率，等待带 jitter。
+// 返回的释放函数在响应体关闭时由 DoRequest 调用；请求失败时 DoRequest 自己释放。
+func (t *Throttle) Acquire(ctx context.Context, host string) (func(), error) {
+	b := t.bucket(host)
 	select {
-	case t.sem <- struct{}{}:
+	case b.sem <- struct{}{}:
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	release := func() { <-t.sem }
-	t.mu.Lock()
+	release := func() { <-b.sem }
+
+	b.mu.Lock()
 	now := time.Now()
-	if t.next.Before(now) {
-		t.next = now
+	if b.next.Before(now) {
+		b.next = now
 	}
-	at := t.next
-	t.next = at.Add(time.Duration(float64(t.interval) / t.factor))
-	t.mu.Unlock()
+	at := b.next
+	b.next = at.Add(time.Duration(float64(b.interval) / b.factor))
+	b.mu.Unlock()
 	if d := time.Until(at); d > 0 {
+		d = jitter(d)
 		timer := time.NewTimer(d)
 		defer timer.Stop()
 		select {
@@ -88,39 +115,56 @@ func (t *Throttle) Acquire(ctx context.Context) (func(), error) {
 	return release, nil
 }
 
-// Penalize 收到拦截信号：速率减半。
-func (t *Throttle) Penalize() {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.factor /= 2
-	if t.factor < 0.125 {
-		t.factor = 0.125
+// jitter ±20% 抖动（<2ms 的等待不抖——精度没意义，还费一次随机数）。
+func jitter(d time.Duration) time.Duration {
+	if d < 2*time.Millisecond {
+		return d
 	}
-	t.okStreak = 0
+	spread := int64(d) / 5 // 20%
+	return d - time.Duration(spread) + time.Duration(rand.Int63n(2*spread+1))
+}
+
+// Penalize 收到拦截信号：速率减半；429 限流按更重系数退避（÷3）——限流说明
+// 已经触到服务端的速率策略，轻退避只会连环 429。
+func (t *Throttle) Penalize(host, kind string) {
+	b := t.bucket(host)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if kind == "rate_limited" {
+		b.factor /= 3
+	} else {
+		b.factor /= 2
+	}
+	if b.factor < 0.125 {
+		b.factor = 0.125
+	}
+	b.okStreak = 0
 }
 
 // okRequest 一次正常响应；连续 20 次后速率加倍恢复。
-func (t *Throttle) okRequest() {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.factor >= 1 {
+func (t *Throttle) okRequest(host string) {
+	b := t.bucket(host)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.factor >= 1 {
 		return
 	}
-	t.okStreak++
-	if t.okStreak >= 20 {
-		t.factor *= 2
-		if t.factor > 1 {
-			t.factor = 1
+	b.okStreak++
+	if b.okStreak >= 20 {
+		b.factor *= 2
+		if b.factor > 1 {
+			b.factor = 1
 		}
-		t.okStreak = 0
+		b.okStreak = 0
 	}
 }
 
-// Factor 当前速率系数（日志 / 提醒用）。
-func (t *Throttle) Factor() float64 {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.factor
+// Factor 目标当前的速率系数（日志 / 提醒用）。
+func (t *Throttle) Factor(host string) float64 {
+	b := t.bucket(host)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.factor
 }
 
 // ---------- 拦截识别 ----------
@@ -159,10 +203,6 @@ var blockPhrases = []string{
 	"安全拦截", "拦截页面", "网站防火墙",
 }
 
-// blockStatuses 状态码本身就像拦截的集合。
-// netpolicy.go 的 isBlockStatus 也定义了它（含 403/406/429/444/450/501/503），
-// 这里直接用同一个条件，不重复声明。
-
 // DetectBlock 从一次响应判断是不是被拦截。429 直接算限流；其它状态码要有
 // WAF 响应头、厂商特征或挑战页特征才算。普通的 403（比如 /admin 禁止访问）
 // 是一条有价值的结果，不能当成拦截。
@@ -172,14 +212,13 @@ func DetectBlock(status int, hdr http.Header, body string) *BlockInfo {
 		head = head[:4096]
 	}
 	var vendor string
-	for k, vs := range hdr {
+	for k := range hdr {
 		lk := strings.ToLower(k)
 		for _, w := range wafSigns {
 			if w.header != "" && strings.Contains(lk, w.header) {
 				vendor = w.vendor
 			}
 		}
-		_ = vs
 	}
 	if vendor == "" {
 		for _, w := range wafSigns {

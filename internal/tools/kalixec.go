@@ -219,12 +219,30 @@ func (KaliExecTool) Execute(ctx context.Context, args map[string]any, tc *Contex
 	if err != nil && out == "" {
 		return "", Errorf("exec: %v", err)
 	}
-	return MustJSON(map[string]any{
+	res := map[string]any{
 		"tool": "kali_exec", "rc": rcOf(err), "host": "local",
 		"purpose":          ArgString(args, "purpose", ""),
 		"output_truncated": len(out) > 8000,
 		"output":           Truncate(out, 8000),
-	}), nil
+	}
+	// low-and-slow 提示：任务启用了目标限速时，提醒外部扫描器自带低速率参数
+	//（平台无法给 kali_exec 里的 nuclei 降速，只能让模型自己带——ARTEX
+	// noise governor 的「治理延伸到不受平台控制的工具」语义）
+	if hint := throttleHint(tc); hint != "" {
+		res["throttle_hint"] = hint
+	}
+	return MustJSON(res), nil
+}
+
+// throttleHint 限速已启用时给扫描器的 low-and-slow 参数建议（空=未启用限速）。
+func throttleHint(tc *Context) string {
+	if tc == nil || tc.Limits == nil {
+		return ""
+	}
+	l := tc.Limits.withDefaults()
+	return fmt.Sprintf("本任务已启用目标限速（%g req/s、并发 %d，按目标独立计）：外部扫描器请自带低速率参数——"+
+		"nuclei -rl 60 / --rate-limit 100；sqlmap --delay=1；ffuf -rate 60；dirsearch -t 4；"+
+		"gobuster -t 4；nikto -T1；nmap -T2 --max-rate 100", l.RequestRate, l.MaxConcurrency)
 }
 
 func contains(s []string, v string) bool {

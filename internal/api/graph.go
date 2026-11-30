@@ -2,7 +2,10 @@ package api
 
 // graph.go: 资产覆盖图（蓝本 api/dashboard.py asset_graph）。
 // ARTEX 风格层级化（主机→服务→端点）+ 已测/未测三态 + 覆盖度。
-// 已测判定：traffic_logs 命中该 URL/服务（平台工具真实请求过）。
+// 已测判定（锚点优先，ARTEX 覆盖账本语义）：graph_anchors 把探索节点
+// （意图/事实/发现）钉到资产上——「被测过」= 有探索方向锚定它（哪个方向
+// 测的、结果如何可回溯）；traffic_logs 命中降级为兜底（写回工具上线前的
+// 老任务仍可显示）。节点标注「N 方向」= 锚定它的探索方向数。
 
 import (
 	"encoding/json"
@@ -34,6 +37,46 @@ func (a *API) GetGraph(w http.ResponseWriter, r *http.Request) {
 	}
 	trows.Close()
 
+	// 锚点表：asset_id（已解析到资产）与 asset_value（agent 原文，未解析）
+	// 两个键都索引到「锚点行集合」——同一行同时命中两个键只算一个方向，
+	// 方向数 = 命中该资产的锚点行去重数
+	anchorSetByID := map[int64]map[int64]bool{}
+	anchorSetByValue := map[string]map[int64]bool{}
+	grows, _ := a.DB.Query(`SELECT ga.id, COALESCE(ga.asset_id,0), ga.asset_value
+		FROM graph_anchors ga WHERE ga.project_id=? LIMIT 3000`, pid)
+	for grows.Next() {
+		var rowID, aid int64
+		var av string
+		if grows.Scan(&rowID, &aid, &av) == nil {
+			if aid > 0 {
+				if anchorSetByID[aid] == nil {
+					anchorSetByID[aid] = map[int64]bool{}
+				}
+				anchorSetByID[aid][rowID] = true
+			}
+			if av != "" {
+				// 值键统一去参数——带参与不带参都认
+				k := strings.SplitN(av, "?", 2)[0]
+				if anchorSetByValue[k] == nil {
+					anchorSetByValue[k] = map[int64]bool{}
+				}
+				anchorSetByValue[k][rowID] = true
+			}
+		}
+	}
+	grows.Close()
+	// anchorDirs 资产被几个探索方向锚定（id 与值两种命中按行去重）
+	anchorDirs := func(aid int64, val string) int {
+		seen := map[int64]bool{}
+		for row := range anchorSetByID[aid] {
+			seen[row] = true
+		}
+		for row := range anchorSetByValue[strings.SplitN(val, "?", 2)[0]] {
+			seen[row] = true
+		}
+		return len(seen)
+	}
+
 	// 漏洞命中表：target 去参数 → severity
 	findingMap := map[string]string{}
 	frows, _ := a.DB.Query(`SELECT target,severity FROM findings WHERE project_id=? LIMIT 1000`, pid)
@@ -58,23 +101,27 @@ func (a *API) GetGraph(w http.ResponseWriter, r *http.Request) {
 		tested   bool
 		traffic  int
 		findings int
+		dirs     int // 锚定到该资产的探索方向数
 	}
 	hosts := map[string]*hostMeta{}
 	type svcMeta struct {
 		id, host, port, service string
 		tested                  bool
+		dirs                    int
 	}
 	services := map[[2]string]*svcMeta{}
 	type endpointMeta struct {
 		id, host, port, path string
 		query, tested        bool
+		dirs                 int
 	}
 	endpoints := []endpointMeta{}
 
-	arows, _ := a.DB.Query(`SELECT type,value,detail FROM assets WHERE project_id=? LIMIT 800`, pid)
+	arows, _ := a.DB.Query(`SELECT id,type,value,detail FROM assets WHERE project_id=? LIMIT 800`, pid)
 	for arows.Next() {
+		var aid int64
 		var typ, val, detailStr string
-		if arows.Scan(&typ, &val, &detailStr) != nil || val == "" {
+		if arows.Scan(&aid, &typ, &val, &detailStr) != nil || val == "" {
 			continue
 		}
 		var detail map[string]any
@@ -83,6 +130,10 @@ func (a *API) GetGraph(w http.ResponseWriter, r *http.Request) {
 		case "ip", "domain":
 			if hosts[val] == nil {
 				hosts[val] = &hostMeta{}
+			}
+			if d := anchorDirs(aid, val); d > 0 {
+				hosts[val].tested = true
+				hosts[val].dirs = d
 			}
 		case "port":
 			host := hostOf(val)
@@ -106,6 +157,10 @@ func (a *API) GetGraph(w http.ResponseWriter, r *http.Request) {
 				services[key].tested = true
 				_ = e
 			}
+			if d := anchorDirs(aid, val); d > 0 {
+				services[key].tested = true
+				services[key].dirs = d
+			}
 		case "url":
 			pr, err := url.Parse(val)
 			if err != nil {
@@ -122,13 +177,17 @@ func (a *API) GetGraph(w http.ResponseWriter, r *http.Request) {
 			}
 			base := strings.SplitN(val, "?", 2)[0]
 			e, hit := trafficMap[base]
+			dirs := anchorDirs(aid, base)
 			endpoints = append(endpoints, endpointMeta{
 				id: val, host: host, port: port, path: orDefault(pr.Path, "/"),
-				query: pr.RawQuery != "", tested: hit,
+				query: pr.RawQuery != "", tested: dirs > 0 || hit, dirs: dirs,
 			})
-			if hit && hosts[host] != nil {
+			if (dirs > 0 || hit) && hosts[host] != nil {
 				hosts[host].tested = true
 				hosts[host].traffic = e[0]
+				if dirs > hosts[host].dirs {
+					hosts[host].dirs = dirs
+				}
 			}
 			if sev, ok := findingMap[base]; ok && hosts[host] != nil {
 				hosts[host].findings++
@@ -160,8 +219,28 @@ func (a *API) GetGraph(w http.ResponseWriter, r *http.Request) {
 		nodes = append(nodes, node{id, kind, label, sub, tested, size})
 	}
 
+	dirsSuffix := func(d int) string {
+		if d <= 0 {
+			return ""
+		}
+		return " · " + strconv.Itoa(d) + " 方向"
+	}
+	// 端点已测 → 传播到所属服务（服务本身没被单独锚定/请求过，但它的端点
+	// 被探索方向覆盖了，服务就算测过）。传播在节点发射**之前**——addNode
+	// 发射时按当时的值定 tested。
+	for _, e := range endpoints {
+		if !e.tested {
+			continue
+		}
+		if svc, ok := services[[2]string{e.host, e.port}]; ok {
+			svc.tested = true
+			if e.dirs > svc.dirs {
+				svc.dirs = e.dirs
+			}
+		}
+	}
 	for h, m := range hosts {
-		addNode(h, "host", h, "主机", m.tested, 34)
+		addNode(h, "host", h, "主机"+dirsSuffix(m.dirs), m.tested, 34)
 	}
 	for _, svc := range services {
 		nid := svc.host + ":" + svc.port
@@ -169,6 +248,7 @@ func (a *API) GetGraph(w http.ResponseWriter, r *http.Request) {
 		if svc.service != "" {
 			sub += " · " + svc.service
 		}
+		sub += dirsSuffix(svc.dirs)
 		addNode(nid, "service", sub, sub, svc.tested, 26)
 		if _, ok := hosts[svc.host]; ok {
 			edges = append(edges, edge{svc.host, nid})
@@ -179,7 +259,7 @@ func (a *API) GetGraph(w http.ResponseWriter, r *http.Request) {
 		nodeIDs[n.ID] = true
 	}
 	for _, e := range endpoints {
-		sub := ":" + e.port + " · 端点"
+		sub := ":" + e.port + " · 端点" + dirsSuffix(e.dirs)
 		addNode(e.id, "endpoint", e.id, sub, e.tested, 18)
 		attach := ""
 		if svc, ok := services[[2]string{e.host, e.port}]; ok {

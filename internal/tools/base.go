@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -177,11 +178,16 @@ func Register(t Tool) { registry[t.Name()] = t }
 // 所有自研 HTTP 工具都应走这个方法，不要自己建 http.Client——否则限速和拦截
 // 识别都不生效，被目标封了模型也不知道。
 func (tc *Context) DoRequest(ctx context.Context, method, rawURL, body string, headers map[string]string, follow bool) (int, string, string, *BlockInfo, error) {
+	// 限速按目标 host 分桶：先解析 host（解析失败按 default 桶兜底）
+	throttleHost := ""
+	if u, perr := url.Parse(rawURL); perr == nil {
+		throttleHost = u.Hostname()
+	}
 	if tc.Limits != nil {
 		if tc.throttle == nil {
 			tc.throttle = NewThrottle(*tc.Limits)
 		}
-		release, err := tc.throttle.Acquire(ctx)
+		release, err := tc.throttle.Acquire(ctx, throttleHost)
 		if err != nil {
 			return 0, "", "", nil, err
 		}
@@ -237,9 +243,9 @@ func (tc *Context) DoRequest(ctx context.Context, method, rawURL, body string, h
 	}
 	block := DetectBlock(status, resp.Header, respBody)
 	if block != nil && tc.throttle != nil {
-		tc.throttle.Penalize()
+		tc.throttle.Penalize(throttleHost, block.Kind)
 	} else if tc.throttle != nil {
-		tc.throttle.okRequest()
+		tc.throttle.okRequest(throttleHost)
 	}
 	return status, respBody, finalURL, block, nil
 }
