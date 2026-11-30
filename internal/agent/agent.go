@@ -382,9 +382,18 @@ func (a *Agent) executeOne(ctx context.Context, call llm.ToolCall, byName map[st
 		}, ""
 	}
 	delete(a.failStreak, sig) // 成功即重置该签名的计数
+	// ── 注入诱饵检测（inject_detect.go）：命中在边界外打平台注解 + 落审计──
+	// 注解是可信通道话术；诱饵原文仍在边界内（数据不隐藏，模型自行判断）
+	injNote := ""
+	if hit := tools.DetectInjection(out); hit.Note != "" {
+		injNote = hit.Note + "\n\n"
+		if a.ctx != nil && a.ctx.Reporter != nil {
+			a.ctx.Reporter.Log(ctx, "guard", a.opts.Stage, hit.Audit)
+		}
+	}
 	// 工具正文包不可信边界（untrusted.go）；收敛检测读原始 out，提示是平台
 	// 话术，拼在边界外
-	content := a.ub.wrap(tools.Truncate(out, 6000))
+	content := injNote + a.ub.wrap(tools.Truncate(out, 6000))
 	// ── 响应收敛检测：归一化（数字→N）指纹，滑窗 3 次全同提示换思路 ──
 	if conv := a.noteConverge(out); conv != "" {
 		content += "\n\n" + conv
