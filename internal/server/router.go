@@ -161,6 +161,7 @@ func NewRouter(a *api.API, bus *events.Bus, am *auth.Middleware, nodeAuth *auth.
 		apig.Post("/api/mcp/{server_id}/test", a.TestMCP)
 		apig.Get("/api/skills", a.ListSkills)
 		apig.Post("/api/skills", a.CreateSkill)
+		apig.Post("/api/skills/upload", a.UploadSkills)
 		apig.Put("/api/skills/{skill_id}", a.UpdateSkill)
 		apig.Get("/api/skills/{skill_id}/content", a.SkillContent)
 		apig.Delete("/api/skills/{skill_id}", a.DeleteSkill)

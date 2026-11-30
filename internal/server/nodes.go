@@ -196,18 +196,21 @@ func (n *NodeAPI) Register(w http.ResponseWriter, r *http.Request) {
 	caps, _ := json.Marshal(req.Capabilities)
 	// UPSERT：SSH 部署会预插 deploying 行——注册即激活（换 token 上线），
 	// 重复注册（节点重装/重试）也是换 token 续用同一行。
-	res, err := n.DB.Exec(`
+	if _, err := n.DB.Exec(`
 		INSERT INTO nodes(name,token,capabilities,platform,status,last_seen) VALUES(?,?,?,?, 'online', ?)
 		ON CONFLICT(name) DO UPDATE SET token=excluded.token, capabilities=excluded.capabilities,
 			platform=excluded.platform, status='online', last_seen=excluded.last_seen`,
-		req.Name, tok, string(caps), req.Platform, store.Now())
-	if err != nil {
+		req.Name, tok, string(caps), req.Platform, store.Now()); err != nil {
 		jerr(w, 500, err.Error())
 		return
 	}
-	id, _ := res.LastInsertId()
-	if id == 0 { // UPSERT 命中已有行时 LastInsertId 无意义——查回
-		_ = n.DB.QueryRow(`SELECT id FROM nodes WHERE name=?`, req.Name).Scan(&id)
+	// UPSERT 命中已有行时 LastInsertId 会返回本次 INSERT 试探分配的 rowid（与
+	// 实际行 id 无关），拿它当 node_id 会让心跳/轮询指向不存在的节点：界面短暂
+	// 在线后掉线、任务永远领不到。统一按唯一键查回真实 id。
+	var id int64
+	if err := n.DB.QueryRow(`SELECT id FROM nodes WHERE name=?`, req.Name).Scan(&id); err != nil {
+		jerr(w, 500, err.Error())
+		return
 	}
 	if n.NodeAuth != nil {
 		n.NodeAuth.Set(tok, id)
@@ -227,8 +230,15 @@ func (n *NodeAPI) Heartbeat(w http.ResponseWriter, r *http.Request) {
 		jerr(w, 422, "node_id required")
 		return
 	}
-	if _, err := n.DB.Exec(`UPDATE nodes SET last_seen=?,status='online' WHERE id=?`, store.Now(), req.NodeID); err != nil {
+	res, err := n.DB.Exec(`UPDATE nodes SET last_seen=?,status='online' WHERE id=?`, store.Now(), req.NodeID)
+	if err != nil {
 		jerr(w, 500, err.Error())
+		return
+	}
+	// 节点行不存在（被删/注册返回了错误 id）：明确回 404 而不是 200。节点侧
+	// 收到非 200 会重新注册并拿回正确 id——自愈，不会带着坏 id 空转一整天。
+	if rowsAffected(res) == 0 {
+		jerr(w, http.StatusNotFound, "node not found")
 		return
 	}
 	if len(req.Tools) > 0 && json.Valid(req.Tools) {
@@ -615,7 +625,7 @@ func parseSkillMeta(id, content string) (string, string) {
 }
 
 // NodeSkill: GET /api/nodes/skill?name= — 节点按需拉取技能全文
-//（任务书只带索引，skill_get 工具经此回连；鉴权与 /api/nodes/knowledge 同）。
+// （任务书只带索引，skill_get 工具经此回连；鉴权与 /api/nodes/knowledge 同）。
 func (n *NodeAPI) NodeSkill(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimSpace(r.URL.Query().Get("name"))
 	if name == "" {

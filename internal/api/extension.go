@@ -5,6 +5,7 @@ package api
 // 存储约定：配置走 settings 表键值，skill 正文走 DataDir/skills/*.md。
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"database/sql"
@@ -538,6 +539,193 @@ func (a *API) UpdateSkill(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	respondJSON(w, 200, map[string]any{"ok": true})
+}
+
+// UploadSkills POST /api/skills/upload —— multipart zip 上传（支持 Anthropic 目录式
+// 和平铺两种布局）；zip 内技能扫描验证后合入技能目录，重复 id 跳过。
+func (a *API) UploadSkills(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseMultipartForm(100 << 20); err != nil { // 100MB 上限
+		respondErr(w, 400, "multipart 解析失败: "+err.Error())
+		return
+	}
+	file, _, err := r.FormFile("file")
+	if err != nil {
+		respondErr(w, 400, "缺少 file 字段")
+		return
+	}
+	defer file.Close()
+	data, err := io.ReadAll(file)
+	if err != nil || len(data) < 4 {
+		respondErr(w, 400, "文件读取失败或为空")
+		return
+	}
+	// 解压到临时目录
+	tmpDir, err := os.MkdirTemp("", "argus-skills-upload-*")
+	if err != nil {
+		respondErr(w, 500, "临时目录创建失败: "+err.Error())
+		return
+	}
+	defer os.RemoveAll(tmpDir)
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		respondErr(w, 400, "zip 解压失败: "+err.Error())
+		return
+	}
+	// 提取 zip 到临时目录
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		path := filepath.Clean(filepath.Join(tmpDir, f.Name))
+		if !strings.HasPrefix(path, tmpDir) {
+			continue // zip slip 防护
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			continue
+		}
+		content, _ := io.ReadAll(rc)
+		rc.Close()
+		if len(content) > 0 {
+			_ = os.WriteFile(path, content, 0o644)
+		}
+	}
+	// 扫描临时目录里的有效技能（两种布局）
+	type foundSkill struct {
+		id      string
+		srcPath string // SKILL.md 完整路径
+		dirMode bool   // 目录式时 true（含资源文件）
+	}
+	entries, _ := os.ReadDir(tmpDir)
+	var found []foundSkill
+	seenIDs := map[string]bool{}
+	// 先扫目录式：skills/<id>/SKILL.md
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		skillMd := filepath.Join(tmpDir, e.Name(), "SKILL.md")
+		if _, err := os.Stat(skillMd); err != nil {
+			continue
+		}
+		if _, ok := seenIDs[e.Name()]; ok {
+			continue
+		}
+		seenIDs[e.Name()] = true
+		found = append(found, foundSkill{id: e.Name(), srcPath: skillMd, dirMode: true})
+	}
+	// 再扫平铺：<id>.md（排除已经被目录式占用 id 的）
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
+			continue
+		}
+		id := strings.TrimSuffix(e.Name(), ".md")
+		if seenIDs[id] {
+			continue
+		}
+		seenIDs[id] = true
+		found = append(found, foundSkill{id: id, srcPath: filepath.Join(tmpDir, e.Name()), dirMode: false})
+	}
+	// 合入技能目录：跳过已存在的 id
+	skillDir := extSkillsDir()
+	_ = os.MkdirAll(skillDir, 0o755)
+	meta := extSkillMeta(a.DB)
+	imported := 0
+	skipped := 0
+	for _, fs := range found {
+		// 检查是否已存在（平铺或目录式）
+		if extSkillExists(fs.id) {
+			skipped++
+			continue
+		}
+		dst := filepath.Join(skillDir, fs.id)
+		if fs.dirMode {
+			// 目录式：整个目录复制过去
+			if err := copyDir(filepath.Dir(fs.srcPath), dst); err != nil {
+				continue
+			}
+		} else {
+			if err := os.MkdirAll(skillDir, 0o755); err != nil {
+				continue
+			}
+			b, err := os.ReadFile(fs.srcPath)
+			if err != nil {
+				continue
+			}
+			if err := os.WriteFile(filepath.Join(skillDir, fs.id+".md"), b, 0o644); err != nil {
+				continue
+			}
+		}
+		// 解析 frontmatter 拿展示名
+		showName := skillNameFromFrontmatter(fs.srcPath, fs.id)
+		meta = append(meta, map[string]any{
+			"id": fs.id, "name": showName, "enabled": false,
+		})
+		imported++
+	}
+	if imported > 0 {
+		_ = saveSettingKey(a.DB, "skills", meta)
+	}
+	respondJSON(w, 200, map[string]any{
+		"ok": true, "imported": imported, "skipped": skipped,
+	})
+}
+
+// extSkillExists 技能是否已存在（平铺 .md 或目录式 SKILL.md）。
+func extSkillExists(id string) bool {
+	dir := extSkillsDir()
+	if _, err := os.Stat(filepath.Join(dir, id+".md")); err == nil {
+		return true
+	}
+	if _, err := os.Stat(filepath.Join(dir, id, "SKILL.md")); err == nil {
+		return true
+	}
+	return false
+}
+
+// copyDir 递归复制目录。
+func copyDir(src, dst string) error {
+	return filepath.WalkDir(src, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(src, path)
+		dest := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(dest, 0o755)
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(dest, b, 0o644)
+	})
+}
+
+// skillNameFromFrontmatter 从 SKILL.md 文件提取展示名（api 包内的简版，不依赖 server 包）。
+func skillNameFromFrontmatter(path, fallback string) string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return fallback
+	}
+	content := string(b)
+	if strings.HasPrefix(content, "---\n") || strings.HasPrefix(content, "---\r\n") {
+		end := strings.Index(content[4:], "\n---")
+		if end >= 0 {
+			for _, line := range strings.Split(content[4:4+end], "\n") {
+				trimmed := strings.TrimSpace(line)
+				if strings.HasPrefix(trimmed, "name:") {
+					if v := strings.TrimSpace(strings.TrimPrefix(trimmed, "name:")); v != "" {
+						return v
+					}
+				}
+			}
+		}
+	}
+	return fallback
 }
 
 // SkillContent GET /api/skills/{skill_id}/content

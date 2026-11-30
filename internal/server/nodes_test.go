@@ -1,11 +1,14 @@
 package server
 
 import (
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/wooluo/argus/internal/auth"
 	"github.com/wooluo/argus/internal/events"
 	"github.com/wooluo/argus/internal/store"
 )
@@ -65,6 +68,77 @@ func TestReportResultPersistsTokensAndStage(t *testing.T) {
 	}
 	if stage != "verify" || done != `["recon","mapping","vulnscan"]` {
 		t.Errorf("阶段进度不符: stage=%q done=%s（未知 stage 应忽略）", stage, done)
+	}
+}
+
+// 注册返回的 node_id 必须是库里真实行 id（部署预插行的场景最容易踩 SQLite
+// UPSERT + LastInsertId 的坑）：错 id 会让心跳更新 0 行却回 200、轮询 404，
+// 表现为「节点短暂在线后一直断开、调不动」。
+func TestRegisterUsesExistingNodeID(t *testing.T) {
+	db, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// SSH 部署会先插一行 deploying；节点随后注册命中唯一键 name。
+	if _, err := db.Exec(`INSERT INTO nodes(name,token,status) VALUES('kali','', 'deploying')`); err != nil {
+		t.Fatal(err)
+	}
+	var want int64
+	if err := db.QueryRow(`SELECT id FROM nodes WHERE name='kali'`).Scan(&want); err != nil {
+		t.Fatal(err)
+	}
+	na := auth.NewNodeAuth()
+	n := &NodeAPI{DB: db, Bus: events.NewBus(), NodeAuth: na}
+
+	rec := httptest.NewRecorder()
+	n.Register(rec, httptest.NewRequest(http.MethodPost, "/api/nodes/register",
+		strings.NewReader(`{"name":"kali","platform":"linux/arm64"}`)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("register code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var got struct {
+		NodeID int64  `json:"node_id"`
+		Token  string `json:"token"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.NodeID != want {
+		t.Fatalf("注册返回 node_id=%d，库里真实 id=%d", got.NodeID, want)
+	}
+	hb := httptest.NewRequest(http.MethodPost, "/api/nodes/heartbeat", nil)
+	hb.Header.Set("Authorization", "Bearer "+got.Token)
+	if id := na.Check(hb); id != want {
+		t.Fatalf("节点 token 绑定到 id=%d，期望 %d", id, want)
+	}
+	var cnt int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM nodes`).Scan(&cnt)
+	if cnt != 1 {
+		t.Fatalf("重复注册不应新建行，当前 %d 行", cnt)
+	}
+
+	// 心跳按返回的 id 应更新到真实行
+	rec = httptest.NewRecorder()
+	n.Heartbeat(rec, httptest.NewRequest(http.MethodPost, "/api/nodes/heartbeat",
+		strings.NewReader(fmt.Sprintf(`{"node_id":%d}`, got.NodeID))))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("heartbeat code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var lastSeen string
+	if err := db.QueryRow(`SELECT last_seen FROM nodes WHERE id=?`, want).Scan(&lastSeen); err != nil {
+		t.Fatal(err)
+	}
+	if lastSeen == "" {
+		t.Fatal("心跳未落到真实节点行")
+	}
+
+	// 不存在的节点 id：回 404 让节点重新注册，而不是 200 静默空转
+	rec = httptest.NewRecorder()
+	n.Heartbeat(rec, httptest.NewRequest(http.MethodPost, "/api/nodes/heartbeat",
+		strings.NewReader(`{"node_id":9999}`)))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("未知节点心跳应 404，得到 %d", rec.Code)
 	}
 }
 
