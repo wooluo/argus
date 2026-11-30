@@ -342,17 +342,20 @@ func (t *tunnel) reconnect() {
 			return
 		default:
 		}
-		c, err := deploy.DialSSH(t.cfg)
-		if err == nil {
-			t.client = c
-			if err := t.serve(); err == nil {
+		conn, dialErr := deploy.DialSSH(t.cfg)
+		if dialErr == nil {
+			t.client = conn
+			serveErr := t.serve()
+			if serveErr == nil {
 				log.Printf("[tunnel] %s 重连成功", t.name)
 				return
 			}
-			c.Close()
-		}
-		if i%6 == 0 { // 每约 1 分钟打一条，避免刷屏
-			log.Printf("[tunnel] %s 重连中（第 %d 次）: %v", t.name, i+1, err)
+			conn.Close()
+			if i%6 == 0 { // 每约 1 分钟打一条，避免刷屏
+				log.Printf("[tunnel] %s 重连中（第 %d 次）: %v", t.name, i+1, serveErr)
+			}
+		} else if i%6 == 0 {
+			log.Printf("[tunnel] %s 重连中（第 %d 次）: %v", t.name, i+1, dialErr)
 		}
 		time.Sleep(10 * time.Second)
 	}
