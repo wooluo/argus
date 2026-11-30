@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -519,7 +520,10 @@ func agentOverride(db *sql.DB, role string) (string, int) {
 	return "", 0
 }
 
-// buildSkillBlock 启用的 skills 正文拼接（蓝本 skills 注入任务书）。
+// buildSkillBlock 启用技能的**索引**（渐进式披露，hack-skills 设计思路）：
+// 每个技能一行「name — description」，正文由 agent 用 skill_get(name) 经节点
+// 通道回连拉取。旧版整文注入有三个硬伤——最多 5 个、每个截 2000 字符（剧本
+// 动辄 20KB 被腰斩）、全量启用时撑爆任务书；索引行很便宜，几十个技能随意开。
 func (n *NodeAPI) buildSkillBlock() string {
 	dir := filepath.Join(config.Load().DataDir, "skills")
 	entries, err := os.ReadDir(dir)
@@ -528,33 +532,109 @@ func (n *NodeAPI) buildSkillBlock() string {
 	}
 	var meta []map[string]any
 	_ = json.Unmarshal([]byte(store.GetSetting(n.DB, "skills")), &meta)
-	enabled := map[string]bool{}
+	// 语义：未明确禁用即启用——预置种子开箱即用，UI 里逐个关闭的才排除。
+	// 原语义（settings 里列出的才启用）在全新安装（settings 为空）时会把
+	// 预置技能全部静默排除。
+	disabled := map[string]bool{}
 	for _, m := range meta {
 		id, _ := m["id"].(string)
-		if on, ok := m["enabled"].(bool); !ok || on {
-			enabled[id] = true
+		if on, ok := m["enabled"].(bool); ok && !on {
+			disabled[id] = true
 		}
 	}
-	var parts []string
+	var lines []string
 	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".md") {
+			continue
+		}
 		id := strings.TrimSuffix(e.Name(), ".md")
-		if !strings.HasSuffix(e.Name(), ".md") || !enabled[id] || len(parts) >= 5 {
+		if disabled[id] || len(lines) >= 40 {
 			continue
 		}
 		b, err := os.ReadFile(filepath.Join(dir, e.Name()))
 		if err != nil {
 			continue
 		}
-		content := string(b)
-		if len(content) > 2000 {
-			content = content[:2000]
-		}
-		parts = append(parts, content)
+		name, desc := parseSkillMeta(id, string(b))
+		lines = append(lines, "- "+name+" — "+desc)
 	}
-	if len(parts) == 0 {
+	if len(lines) == 0 {
 		return ""
 	}
-	return "## Skill 领域知识（已启用，按需应用）\n\n" + strings.Join(parts, "\n\n") + "\n"
+	return "## Skill 领域知识库（" + strconv.Itoa(len(lines)) + " 个已启用）\n" +
+		"命中场景时用 skill_get(name) 拉取全文剧本——先看索引选对技能再动手：\n" +
+		strings.Join(lines, "\n") + "\n"
+}
+
+// parseSkillMeta 技能元数据：YAML frontmatter 的 name/description（description
+// 支持 >- 折叠块），fallback 用首个 # 标题；desc 截 160 字符。
+func parseSkillMeta(id, content string) (string, string) {
+	name, desc := id, ""
+	// frontmatter 块
+	if strings.HasPrefix(content, "---\n") || strings.HasPrefix(content, "---\r\n") {
+		end := strings.Index(content[4:], "\n---")
+		if end >= 0 {
+			fm := content[4 : 4+end]
+			inDescBlock := false
+			for _, line := range strings.Split(fm, "\n") {
+				trimmed := strings.TrimSpace(line)
+				if strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") {
+					if inDescBlock && trimmed != "" {
+						desc += " " + trimmed
+					}
+					continue
+				}
+				inDescBlock = false
+				if strings.HasPrefix(trimmed, "name:") {
+					name = strings.TrimSpace(strings.TrimPrefix(trimmed, "name:"))
+				} else if strings.HasPrefix(trimmed, "description:") {
+					rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "description:"))
+					rest = strings.TrimPrefix(rest, ">-")
+					rest = strings.TrimPrefix(rest, "|-")
+					rest = strings.TrimPrefix(rest, "|")
+					rest = strings.TrimSpace(rest)
+					if rest != "" {
+						desc = rest
+					} else {
+						inDescBlock = true // >- 折叠块：后续缩进行是内容
+					}
+				}
+			}
+		}
+	}
+	if desc == "" {
+		for _, line := range strings.Split(content, "\n") {
+			if strings.HasPrefix(line, "# ") {
+				desc = strings.TrimSpace(line[2:])
+				break
+			}
+		}
+	}
+	if name == "" {
+		name = id
+	}
+	desc = strings.TrimSpace(desc)
+	if len(desc) > 160 {
+		desc = string([]rune(desc)[:160]) + "…"
+	}
+	return name, desc
+}
+
+// NodeSkill: GET /api/nodes/skill?name= — 节点按需拉取技能全文
+//（任务书只带索引，skill_get 工具经此回连；鉴权与 /api/nodes/knowledge 同）。
+func (n *NodeAPI) NodeSkill(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimSpace(r.URL.Query().Get("name"))
+	if name == "" {
+		jerr(w, 422, "name required")
+		return
+	}
+	b, err := os.ReadFile(filepath.Join(config.Load().DataDir, "skills",
+		regexp.MustCompile(`[^a-zA-Z0-9_\-]`).ReplaceAllString(name, "_")+".md"))
+	if err != nil {
+		jerr(w, 404, "skill not found: "+name)
+		return
+	}
+	jout(w, 200, map[string]any{"name": name, "content": string(b)})
 }
 
 // buildContinueSummary 断点续测摘要：指定任务起止窗口内的漏洞 + 资产（蓝本 continue_from）。

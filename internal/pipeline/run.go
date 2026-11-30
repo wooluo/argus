@@ -61,6 +61,9 @@ func Run(ctx context.Context, b Brief, onFlush func(Result) error) *Result {
 	if tc.Extra == nil {
 		tc.Extra = map[string]any{}
 	}
+	if b.SkillFetch != nil {
+		tc.Extra["skill_fetch"] = b.SkillFetch
+	}
 	tc.Extra["graph_snapshot"] = func() []tools.GraphNode { return rep.snapshot().Graph }
 	tc.Extra["graph_state_update"] = func(id int64, state string) error {
 		return rep.updateGraphNodeState(context.Background(), id, state)

@@ -1,0 +1,8 @@
+# Skills 来源与许可
+
+本目录的技能剧本内容来自 [yaklang/hack-skills](https://github.com/yaklang/hack-skills)
+（MIT License，© Yak Lang contributors），经筛选（Web 渗透相关 22 篇）后随 argus 内置分发。
+
+- 原仓库许可：MIT（https://github.com/yaklang/hack-skills/blob/main/LICENSE）
+- 本项目整体许可不变（MIT）；本目录内容遵循原许可条款
+- 内容为渗透测试方法论与检查清单，仅供授权范围内的安全测试使用

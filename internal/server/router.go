@@ -237,6 +237,7 @@ func NewRouter(a *api.API, bus *events.Bus, am *auth.Middleware, nodeAuth *auth.
 			ng.Get("/approvals/{id}", nodeAPI.GetApproval)
 			// 运行中情报：节点轮询拉取操作员提交的情报
 			ng.Get("/intel", nodeAPI.NodeIntel)
+			ng.Get("/skill", nodeAPI.NodeSkill)
 			// 知识条目全文：任务书只带索引，节点按需拉取
 			ng.Get("/knowledge/{kid}", nodeAPI.NodeKnowledge)
 		})

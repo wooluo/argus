@@ -43,6 +43,7 @@ func main() {
 		log.Fatalf("open db: %v", err)
 	}
 	defer db.Close()
+	api.SeedSkills(cfg.DataDir) // 内置技能剧本预置（目录已有 .md 则跳过）
 
 	bus := events.NewBus()
 	am := auth.New(cfg.Token)

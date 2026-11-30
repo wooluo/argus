@@ -148,6 +148,8 @@ func execTask(p *pollTask) *pipeline.Result {
 	}
 	// 知识条目全文拉取（knowledge_get 用）：任务书只带索引，命中后回连 server
 	brief.KnowledgeFetch = knowledgeFetch(brief.TaskID)
+	// 技能全文拉取（skill_get 用）：任务书只带技能索引
+	brief.SkillFetch = skillFetch(brief.TaskID)
 	// 增量上报：节流与重发由 pipeline 的 flusher 负责（≥5s 一次、server 确认
 	// 后才推进游标、失败下个周期重发）——这里只管发并如实返回成败
 	onFlush := func(inc pipeline.Result) error {
@@ -186,6 +188,27 @@ func execTask(p *pollTask) *pipeline.Result {
 
 // knowledgeFetch 按需拉取知识条目全文：回连 server 的节点面接口，由 server
 // 按 task_id 判定该条目对本项目是否可见（别的项目的专属条目拿不到）。
+// skillFetch 按需拉取技能全文：回连 server 节点面接口（任务书只带索引）。
+func skillFetch(taskID int64) func(string) (string, error) {
+	return func(name string) (string, error) {
+		code, body, err := call("GET", fmt.Sprintf("/api/nodes/skill?name=%s&task_id=%d",
+			url.QueryEscape(name), taskID), nil)
+		if err != nil {
+			return "", err
+		}
+		if code != 200 {
+			return "", fmt.Errorf("code=%d", code)
+		}
+		var resp struct {
+			Content string `json:"content"`
+		}
+		if json.Unmarshal(body, &resp) != nil || resp.Content == "" {
+			return "", fmt.Errorf("技能 %s 内容为空", name)
+		}
+		return resp.Content, nil
+	}
+}
+
 func knowledgeFetch(taskID int64) tools.KnowledgeFetcher {
 	return func(id string) (string, error) {
 		code, body, err := call("GET",

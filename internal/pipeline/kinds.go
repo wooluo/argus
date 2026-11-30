@@ -26,7 +26,7 @@ type KindDef struct {
 var kindCoreTools = []string{
 	"report_finding", "finding_step", "update_finding",
 	"knowledge_save", "knowledge_search", "knowledge_get",
-	"record_fact", "submit_intent",
+	"record_fact", "submit_intent", "skill_get",
 }
 
 var KINDS = map[string]KindDef{

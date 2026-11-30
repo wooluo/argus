@@ -21,10 +21,9 @@ func TestCheckBlacklist(t *testing.T) {
 }
 
 // TestRegistryCount 全部工具注册成功（init panic / 漏注册都会在此暴露）。
-// 43 = 38 个 + ip_intel / email_intel / username_hunt / wayback_history /
-// doc_metadata（OsintHunter 借鉴的 OSINT 情报组）。
+// 44 = 43 个 + skill_get（技能剧本按需拉取）。
 func TestRegistryCount(t *testing.T) {
-	if n := len(Names()); n != 43 {
-		t.Fatalf("registered %d tools, want 43: %v", n, Names())
+	if n := len(Names()); n != 44 {
+		t.Fatalf("registered %d tools, want 44: %v", n, Names())
 	}
 }

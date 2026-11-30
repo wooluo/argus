@@ -43,7 +43,7 @@ var STAGE_TOOLS = map[string][]string{
 		"username_hunt", "doc_metadata",
 		"web_login", "http_fetch", "kali_exec", "kali_install",
 		"run_script", "knowledge_save", "knowledge_search", "knowledge_get", "msf_search",
-		"github_search", "github_fetch", "exploitdb_search", "record_fact", "submit_intent", "graph_overview"},
+		"github_search", "github_fetch", "exploitdb_search", "record_fact", "submit_intent", "graph_overview", "skill_get"},
 	"mapping": {"host_discovery", "http_alive", "httpx_probe", "nmap_scan",
 		"port_scan", "katana_crawl", "web_crawl", "web_login", "http_fetch",
 		"dir_brute", "kali_exec", "kali_install", "run_script",
@@ -59,6 +59,6 @@ var STAGE_TOOLS = map[string][]string{
 		"dnslog_check", "dnslog_payload", "report_finding", "finding_step",
 		"payload_search", "exploitdb_fetch", "kali_exec", "kali_install",
 		"run_script", "knowledge_save", "knowledge_search", "knowledge_get", "msf_search",
-		"github_search", "github_fetch", "exploitdb_search", "record_fact", "submit_intent", "graph_overview"},
+		"github_search", "github_fetch", "exploitdb_search", "record_fact", "submit_intent", "graph_overview", "skill_get"},
 	"hunt": nil, // 全量（All()）
 }

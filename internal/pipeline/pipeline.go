@@ -43,6 +43,9 @@ type Brief struct {
 	// KnowledgeFetch 按需拉取知识条目全文（节点注入，回连 server）。此时
 	// Knowledge 字段只是索引（标题 + 何时用它），条目再多也不撑爆任务书。
 	KnowledgeFetch tools.KnowledgeFetcher `json:"-"`
+	// SkillFetch 按需拉取技能全文（skill_get 工具用）。任务书的 Skill 块同样
+	// 只是索引（name — description）——hack-skills 渐进式披露，几十个技能随意开
+	SkillFetch func(name string) (string, error) `json:"-"`
 	// 自定义 Agent（hunt 角色覆盖：prompt 非空时替换内置系统提示词；步数>0 时覆盖预算）。
 	AgentPrompt   string `json:"agent_prompt"`
 	AgentMaxSteps int    `json:"agent_max_steps"`

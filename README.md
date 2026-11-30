@@ -128,7 +128,7 @@ Agent 侦察阶段自主检索目标公网暴露资产（被动测绘，零目�
 │   ├── pipeline/       自主/阶段模式 + 任务后复盘 + 自适应预算
 │   ├── scope/          授权范围护栏（域名/IP/CIDR + allow_hosts）
 │   ├── store/          SQLite + 覆盖率测度
-│   ├── tools/          43 个内置工具（FOFA/nuclei/ip_intel/email_intel/wayback_history/doc_metadata/...）
+│   ├── tools/          44 个内置工具（FOFA/nuclei/ip_intel/email_intel/wayback_history/skill_get/...）
 │   └── ui/             前端构建产物（内嵌托管）
 └── go.mod              纯 Go 依赖（chi + modernc/sqlite，无 CGO）
 ```
@@ -163,6 +163,10 @@ Agent 侦察阶段自主检索目标公网暴露资产（被动测绘，零目�
 - **意图状态机**：open → done/blocked/stopped（`submit_intent node_id+status`），状态修正随增量同步 server，页面与引擎一致
 - **claim fence**：Poll 认领签发一次性令牌，节点写回必须携带；看门狗重排/代停后令牌轮换，僵尸节点的迟到写回被 409 拒绝（进度上报 409 会取消本节点执行，最终结果 409 放弃重试）——不会覆盖接手节点的成果
 
+### 内置技能库（hack-skills 精选，MIT）
+
+首次启动预置 22 篇渗透方法论剧本（来源 [yaklang/hack-skills](https://github.com/yaklang/hack-skills)，MIT）：SQLi/XSS/SSRF/SSTI/XXE/请求走私/文件上传/业务逻辑/反序列化/路径遍历/WAF 绕过/prompt 注入/攻击面测绘/未授权访问等。**渐进式披露**：任务书只带技能索引（name — 一句话描述，几十个随意启用），agent 命中场景时用 `skill_get(name)` 回连拉全文剧本（万数字节的检查清单与 payload 库不占任务书）。管理页可逐个禁用；`<data>/skills/*.md` 可自建技能。
+
 ### 自我迭代闭环
 
 ```
@@ -184,7 +188,7 @@ Agent 侦察阶段自主检索目标公网暴露资产（被动测绘，零目�
 
 本仓库是 [wooluo/AutoPentest](https://github.com/wooluo/AutoPentest) 的 Go 重构，功能对齐：
 
-- ✅ 全部 43 个内置工具 + FOFA + 泛解析过滤 + 响应折叠 + 防空转双闸
+- ✅ 全部 44 个内置工具 + FOFA + 泛解析过滤 + 响应折叠 + 防空转双闸
 - ✅ 知识迭代（保存/BM25 检索/任务后复盘）+ 覆盖率测度（锚点化：资产「已测」由探索方向锚定判定，流量命中兜底，节点标注 N 方向可回链）+ 探索图（结构化写回）
 - ✅ 代理体系（出站/测试流量/AIMD）+ WAF 识别 + 证明回调白名单
 - 🌟 **架构升级**：单二进制部署 / 分布式节点（NAT 友好）/ 纯 Go 无 CGO 交叉编译
