@@ -18,6 +18,7 @@ func (r *captureReporter) SaveTraffic(context.Context, string, string, string, i
 func (r *captureReporter) SaveEvidence(context.Context, string, string, map[string]any)  {}
 func (r *captureReporter) SaveKnowledge(context.Context, Knowledge) error                { return nil }
 func (r *captureReporter) SearchKnowledge(context.Context, string, int) []map[string]any { return nil }
+func (r *captureReporter) AddGraphNode(context.Context, GraphNode) (int64, error)        { return 0, nil }
 func (r *captureReporter) Log(context.Context, string, string, string)                   {}
 func (r *captureReporter) LLMDesc() string                                               { return "test" }
 

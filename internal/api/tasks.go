@@ -12,6 +12,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/wooluo/argus/internal/intel"
+	"github.com/wooluo/argus/internal/pipeline"
 	"github.com/wooluo/argus/internal/store"
 )
 
@@ -21,17 +22,23 @@ import (
 // taskSelect 任务列表与详情共用的查询：带出项目名——任务中心「项目」列读的是
 // project_name（接口曾不带这个字段，整列空白）。
 const taskSelect = `SELECT t.id,t.project_id,COALESCE(NULLIF(p.name,''),'#'||t.project_id),
-	t.status,t.mode,t.current_stage,t.tokens,t.stages_done,t.message,t.created_at,t.started_at,t.finished_at
+	t.status,t.mode,t.kind,t.current_stage,t.tokens,t.stages_done,t.message,t.created_at,t.started_at,t.finished_at,t.cost
 	FROM tasks t LEFT JOIN projects p ON p.id=t.project_id`
 
 func scanTask(sc interface{ Scan(dest ...any) error }, t *store.Task) error {
 	var started, finished sql.NullString
-	if err := sc.Scan(&t.ID, &t.ProjectID, &t.ProjectName, &t.Status, &t.Mode, &t.CurrentStage,
-		&t.Tokens, &t.StagesDone, &t.Message, &t.CreatedAt, &started, &finished); err != nil {
+	var kind sql.NullString
+	var cost sql.NullFloat64
+	if err := sc.Scan(&t.ID, &t.ProjectID, &t.ProjectName, &t.Status, &t.Mode, &kind, &t.CurrentStage,
+		&t.Tokens, &t.StagesDone, &t.Message, &t.CreatedAt, &started, &finished, &cost); err != nil {
 		return err
 	}
+	t.Kind = kind.String
 	t.StartedAt = nilStr(started)
 	t.FinishedAt = nilStr(finished)
+	if cost.Valid {
+		t.Cost = cost.Float64
+	}
 	t.Present()
 	return nil
 }
@@ -112,6 +119,7 @@ func (a *API) StartTask(w http.ResponseWriter, r *http.Request) {
 
 	var req struct {
 		Mode         string `json:"mode"`          // autonomous/staged
+		Kind         string `json:"kind"`          // 任务类型预设：general/osint/network/code（空=general）
 		ContinueFrom int64  `json:"continue_from"` // 断点续测：携带指定任务的成果
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
@@ -122,13 +130,21 @@ func (a *API) StartTask(w http.ResponseWriter, r *http.Request) {
 		respondErr(w, 422, "mode must be autonomous|staged")
 		return
 	}
+	// kind 白名单校验（未知值直接拒绝而不是静默回落——创建时的拼写错误应该被看见）
+	if req.Kind != "" {
+		if _, ok := pipeline.KINDS[strings.ToLower(strings.TrimSpace(req.Kind))]; !ok {
+			respondErr(w, 422, "kind must be one of: general|osint|network|code")
+			return
+		}
+		req.Kind = strings.ToLower(strings.TrimSpace(req.Kind))
+	}
 
 	contNote := ""
 	if req.ContinueFrom > 0 {
 		contNote = fmt.Sprintf("[continue_from=%d]", req.ContinueFrom)
 	}
-	res, err := a.DB.Exec(`INSERT INTO tasks(project_id,mode,status,current_stage,message,continue_from) VALUES(?,?,?,?,?,?)`,
-		pid, req.Mode, "pending", "", contNote, req.ContinueFrom)
+	res, err := a.DB.Exec(`INSERT INTO tasks(project_id,mode,kind,status,current_stage,message,continue_from) VALUES(?,?,?,?,?,?,?)`,
+		pid, req.Mode, req.Kind, "pending", "", contNote, req.ContinueFrom)
 	if err != nil {
 		respondErr(w, 500, err.Error())
 		return
@@ -145,14 +161,18 @@ func (a *API) StartTask(w http.ResponseWriter, r *http.Request) {
 func (a *API) getTaskByID(w http.ResponseWriter, id int64) {
 	var t store.Task
 	var started, finished sql.NullString
-	err := a.DB.QueryRow(`SELECT id,project_id,status,mode,current_stage,tokens,stages_done,message,created_at,started_at,finished_at FROM tasks WHERE id=?`, id).
-		Scan(&t.ID, &t.ProjectID, &t.Status, &t.Mode, &t.CurrentStage, &t.Tokens, &t.StagesDone, &t.Message, &t.CreatedAt, &started, &finished)
+	var cost sql.NullFloat64
+	err := a.DB.QueryRow(`SELECT id,project_id,status,mode,kind,current_stage,tokens,stages_done,message,created_at,started_at,finished_at,cost FROM tasks WHERE id=?`, id).
+		Scan(&t.ID, &t.ProjectID, &t.Status, &t.Mode, &t.Kind, &t.CurrentStage, &t.Tokens, &t.StagesDone, &t.Message, &t.CreatedAt, &started, &finished, &cost)
 	if err != nil {
 		respondErr(w, 500, err.Error())
 		return
 	}
 	t.StartedAt = nilStr(started)
 	t.FinishedAt = nilStr(finished)
+	if cost.Valid {
+		t.Cost = cost.Float64
+	}
 	t.Present()
 	respondJSON(w, 200, t)
 }

@@ -21,9 +21,10 @@ import (
 // Rule 授权范围规则（与 Project.scope 一致）——直接复用 scope.Rule。
 // Brief Poll 下发的任务书输入（node 侧从扩展 Poll 响应组装）。
 type Brief struct {
-	TaskID      int64        `json:"task_id"`
-	Mode        string       `json:"mode"` // autonomous | staged
-	ProjectID   int64        `json:"project_id"`
+	TaskID      int64  `json:"task_id"`
+	Mode        string `json:"mode"` // autonomous | staged
+	Kind        string `json:"kind"` // 任务类型预设（kinds.go）：general/osint/network/code，空=general
+	ProjectID   int64  `json:"project_id"`
 	ProjectName string       `json:"project_name"`
 	Description string       `json:"description"`
 	Knowledge   string       `json:"knowledge"` // server 注入的知识库块（跨任务经验）
@@ -77,6 +78,11 @@ type Finding struct {
 	PoC      string              `json:"poc"`
 	Status   string              `json:"status"`          // pending/confirmed/false_positive（update_finding 可改，随更新同步到 server）
 	Steps    []tools.FindingStep `json:"steps,omitempty"` // 利用链步骤（finding_step 追加）
+	// Fingerprint 三轴指纹（tools.FindingFingerprint 节点侧算好带上；server
+	// 侧会再算一次比对，不信任传输值）。空 = 轴不全。
+	Fingerprint string `json:"fingerprint,omitempty"`
+	// Proof 逐字证据校验（tools.Context.VerifyEvidence）：verbatim/normalized/空。
+	Proof string `json:"proof,omitempty"`
 }
 
 type Asset struct {
@@ -106,11 +112,14 @@ type Result struct {
 	TokensByModel map[string]map[string]int64 `json:"tokens_by_model,omitempty"`
 	// Knowledge 本任务沉淀的经验（结构化回传，server 落知识库）。
 	Knowledge []tools.Knowledge `json:"knowledge,omitempty"`
+	// Graph 探索图写回节点（record_fact/submit_intent 与发现自动建节点），
+	// server 按序落 graph_nodes/edges/anchors。本地编号 = 数组序（1 起）。
+	Graph []tools.GraphNode `json:"graph,omitempty"`
 	// FindingUpdates 自上次增量以来被更新过的发现（最新状态，尽力而为）；
 	// server 按「项目 + 名称 + 目标」更新对应条目。
 	FindingUpdates []Finding `json:"finding_updates,omitempty"`
 	// Reported 经 progress 增量**已被 server 确认**的条数（findings/assets/logs/
-	// traffic/knowledge）——最终 ReportResult 只需发 [Reported.X:] 之后的增量，
+	// traffic/knowledge/graph）——最终 ReportResult 只需发 [Reported.X:] 之后的增量，
 	// 避免全量双写；未经确认的条目自然落在其中，随最终结果送达。
 	Reported struct {
 		Findings  int `json:"findings"`
@@ -118,6 +127,7 @@ type Result struct {
 		Logs      int `json:"logs"`
 		Traffic   int `json:"traffic"`
 		Knowledge int `json:"knowledge"`
+		Graph     int `json:"graph"`
 	} `json:"reported"`
 }
 
@@ -143,6 +153,7 @@ type memReporter struct {
 	sentL     int
 	sentT     int
 	sentK     int
+	sentG     int
 	inflight  bool                                       // 有尚未确认的增量
 	lastFlush time.Time                                  // 上次成功上报时刻（节流基准）
 	onFlush   func(context.Context, Brief, Result) error // 可选：只带未确认条目
@@ -220,6 +231,7 @@ func (m *memReporter) flush(ctx context.Context) {
 		Logs:           m.res.Logs[m.sentL:],
 		Traffic:        m.res.Traffic[m.sentT:],
 		Knowledge:      m.res.Knowledge[m.sentK:],
+		Graph:          m.res.Graph[m.sentG:],
 		FindingUpdates: m.updatedLocked(),
 	}
 	m.mu.Unlock()
@@ -233,10 +245,11 @@ func (m *memReporter) flush(ctx context.Context) {
 	m.sentL += len(inc.Logs)
 	m.sentT += len(inc.Traffic)
 	m.sentK += len(inc.Knowledge)
+	m.sentG += len(inc.Graph)
 	// 上报期间又有新增 → 仍待发
 	m.inflight = m.sentF != len(m.res.Findings) || m.sentA != len(m.res.Assets) ||
 		m.sentL != len(m.res.Logs) || m.sentT != len(m.res.Traffic) ||
-		m.sentK != len(m.res.Knowledge)
+		m.sentK != len(m.res.Knowledge) || m.sentG != len(m.res.Graph)
 	m.mu.Unlock()
 }
 
@@ -276,12 +289,19 @@ func assetDetail(meta map[string]any) string {
 func (m *memReporter) SaveFinding(_ context.Context, f tools.Finding) (int64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	// 同名同目标在本地即合并（server 侧按同一键落库）：返回的本地编号始终指向
-	// 该发现的规范条目，后续 finding_step / update_finding 才落到 server 上那一条。
-	// 并入时只补空字段，不覆盖已有的更详细信息。
+	// 两层去重（本地先行，server 侧按同一组键落库）：①「同名+同目标」精确匹配；
+	// ②三轴指纹匹配（tools.FindingFingerprint）——同一漏洞改个名称/措辞再报也
+	// 归并到规范条目。返回的本地编号始终指向规范条目，后续 finding_step /
+	// update_finding 才落到那一条上。并入时只补空字段，不覆盖已有的更详细信息。
+	fp := f.Fingerprint
+	if fp == "" {
+		fp = tools.FindingFingerprint(f)
+	}
 	for i := range m.res.Findings {
 		e := &m.res.Findings[i]
-		if e.Name != f.Name || e.Target != f.Target {
+		sameExact := e.Name == f.Name && e.Target == f.Target
+		sameFp := fp != "" && e.Fingerprint == fp
+		if !sameExact && !sameFp {
 			continue
 		}
 		if e.Detail == "" {
@@ -296,6 +316,12 @@ func (m *memReporter) SaveFinding(_ context.Context, f tools.Finding) (int64, er
 		if e.Severity == "" {
 			e.Severity = f.Severity
 		}
+		if e.Fingerprint == "" {
+			e.Fingerprint = fp
+		}
+		if e.Proof == "" {
+			e.Proof = f.Proof
+		}
 		e.Steps = append(e.Steps, f.Steps...)
 		m.markDirtyLocked(int64(i + 1))
 		m.flushLocked()
@@ -304,9 +330,41 @@ func (m *memReporter) SaveFinding(_ context.Context, f tools.Finding) (int64, er
 	m.res.Findings = append(m.res.Findings, Finding{
 		Name: f.Name, Severity: f.Severity, Target: f.Target, Detail: f.Detail,
 		Evidence: f.Evidence, PoC: f.PoC, Status: f.Status, Steps: f.Steps,
+		Fingerprint: fp, Proof: f.Proof,
+	})
+	fid := int64(len(m.res.Findings))
+	// 发现同步进探索图（finding 节点 + 目标资产锚点）：探索图据此渲染「发现」
+	// 端点，payload.finding_id 关联回发现库
+	m.res.Graph = append(m.res.Graph, tools.GraphNode{
+		Kind: "finding", Text: tools.Truncate(f.Name, 400),
+		State: findingNodeState(f.Status), Assets: []string{f.Target},
+		FindingID: fid, Seq: int64(len(m.res.Graph) + 1),
 	})
 	m.flushLocked()
-	return int64(len(m.res.Findings)), nil // 1 起的本地编号
+	return fid, nil // 1 起的本地编号
+}
+
+// findingNodeState 发现状态 → 图节点状态。
+func findingNodeState(status string) string {
+	switch status {
+	case "confirmed":
+		return "done"
+	case "false_positive":
+		return "stopped"
+	default:
+		return "open"
+	}
+}
+
+// AddGraphNode 探索图写回：顺序追加，本地编号 = 全局长度（1 起），跨增量
+// 批次的 Parents 引用靠 Seq 对齐。
+func (m *memReporter) AddGraphNode(_ context.Context, n tools.GraphNode) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n.Seq = int64(len(m.res.Graph) + 1)
+	m.res.Graph = append(m.res.Graph, n)
+	m.flushLocked()
+	return n.Seq, nil
 }
 
 // UpdateFinding 更新已有发现。patch 键：status / detail / evidence / poc（覆盖）、

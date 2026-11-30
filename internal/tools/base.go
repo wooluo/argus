@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -43,6 +44,13 @@ type Finding struct {
 	Source   string        `json:"source"`          // 工具名 / agent
 	Status   string        `json:"status"`          // pending/confirmed/false_positive
 	Steps    []FindingStep `json:"steps,omitempty"` // 利用链步骤记录
+	// Fingerprint 三轴确定性指纹（类别+资产+端点，见 finding_fp.go）。节点/
+	// server 双端各自计算比对，「同名+同目标」之外的第二层去重键；空=轴不全，
+	// 回退精确去重。
+	Fingerprint string `json:"fingerprint,omitempty"`
+	// Proof 逐字证据校验结果：verbatim（逐字命中响应原文）/ normalized
+	// （归一后命中）/ 空（未命中或来自外部工具输出）。报告按证明强度标注。
+	Proof string `json:"proof,omitempty"`
 }
 
 // Knowledge 一条待沉淀的经验（节点 → server 知识库）。三层文档：Title 具体
@@ -58,6 +66,24 @@ type Knowledge struct {
 	// Kind 来源类别：reflection（任务后复盘）/ agent（knowledge_save）/
 	// credential（验证过的凭据）。
 	Kind string `json:"kind,omitempty"`
+}
+
+// GraphNode 探索图写回节点（record_fact / submit_intent 写回，发现入库自动
+// 建 finding 节点）。Parents 引用本任务内先前写回返回的 1 起本地编号；
+// Assets 是关联资产的 URL/主机串（server 解析成资产 id 锚定，找不到留原文）。
+// server 按上报顺序持久化，本地编号与数组序一致。
+type GraphNode struct {
+	Kind    string   `json:"kind"`    // intent/fact/finding/hint
+	Text    string   `json:"text"`    // 节点正文（一句话事实/意图）
+	State   string   `json:"state,omitempty"` // open/done/blocked/stopped
+	Assets  []string `json:"assets,omitempty"`
+	Parents []int64  `json:"parents,omitempty"` // 1 起的本地节点编号
+	// FindingID kind=finding 时关联的本地发现编号（server 落 payload.finding_id，
+	// 探索图据此跳转发现库）。
+	FindingID int64 `json:"finding_id,omitempty"`
+	// Seq 任务内全局序号（1 起，memReporter 赋值）。增量分批上报时 server
+	// 靠它对齐 Parents 引用——每批只带未确认的尾部，序号不能按批内位置算。
+	Seq int64 `json:"seq,omitempty"`
 }
 
 const (
@@ -83,6 +109,9 @@ type Reporter interface {
 	SaveKnowledge(ctx context.Context, k Knowledge) error
 	// SearchKnowledge 检索本任务内沉淀的经验（跨任务的知识库见任务书索引）。
 	SearchKnowledge(ctx context.Context, query string, limit int) []map[string]any
+	// AddGraphNode 探索图写回：记录事实/意图/发现节点（结构化血缘），返回
+	// 1 起的本地节点编号（后续写回的 Parents 引用它）。
+	AddGraphNode(ctx context.Context, n GraphNode) (int64, error)
 	// Log 审计日志（stage/actor/内容）。
 	Log(ctx context.Context, actor, stage, message string)
 	// LLMDesc 当前模型描述（任务启动日志用）。
@@ -117,6 +146,11 @@ type Context struct {
 	// Throttle 由 DoRequest 按 Limits 创建；外部只读，内部线程安全。
 	Limits   *Limits
 	throttle *Throttle
+
+	// respRing 最近 HTTP 响应环形缓冲（DoRequest 写入，VerifyEvidence 读）：
+	// 逐字证据校验的数据源，见 finding_fp.go。
+	respMu    sync.Mutex
+	respRing  []respRecord
 }
 
 // Tool 内置工具接口。
@@ -191,6 +225,8 @@ func (tc *Context) DoRequest(ctx context.Context, method, rawURL, body string, h
 	} else {
 		finalURL = rawURL
 	}
+	// 响应压入环形缓冲：report_finding 的逐字证据校验以此为准（finding_fp.go）
+	tc.recordResponse(method, finalURL, status, respBody)
 	// Set-Cookie 回写会话
 	if follow && tc.Session != nil && tc.Session.Cookies != nil {
 		for _, c := range resp.Cookies() {

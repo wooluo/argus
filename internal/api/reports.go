@@ -93,6 +93,28 @@ func (a *API) ExportReport(w http.ResponseWriter, r *http.Request) {
 	if format == "" {
 		format = "md"
 	}
+	name := fmt.Sprintf("report-p%d-%s", id, time.Now().Format("20060102-150405"))
+	// SARIF / JSON 从发现库直接构建——没生成过 LLM 报告也能导（只要发现已入库）
+	switch format {
+	case "sarif", "json":
+		var v map[string]any
+		var err2 error
+		if format == "sarif" {
+			v, err2 = a.buildSARIF(id)
+		} else {
+			v, err2 = a.buildReportJSON(id)
+		}
+		if err2 != nil {
+			respondErr(w, 500, err2.Error())
+			return
+		}
+		if format == "sarif" {
+			writeExport(w, name, "sarif", "application/sarif+json; charset=utf-8", v)
+		} else {
+			writeExport(w, name, "json", "application/json; charset=utf-8", v)
+		}
+		return
+	}
 	var markdown string
 	err := a.DB.QueryRow(
 		`SELECT markdown FROM reports WHERE project_id = ? ORDER BY id DESC LIMIT 1`, id).
@@ -105,7 +127,6 @@ func (a *API) ExportReport(w http.ResponseWriter, r *http.Request) {
 		respondErr(w, 500, err.Error())
 		return
 	}
-	name := fmt.Sprintf("report-p%d-%s", id, time.Now().Format("20060102-150405"))
 	switch format {
 	case "html":
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")

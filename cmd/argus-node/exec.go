@@ -21,6 +21,7 @@ type pollTask struct {
 		TaskID    int    `json:"id"`
 		Name      string `json:"name"`
 		Mode      string `json:"mode"`
+		Kind      string `json:"kind"` // 任务类型预设（general/osint/network/code）
 		ProjectID int    `json:"project_id"`
 	} `json:"task"`
 	Project struct {
@@ -70,6 +71,7 @@ func (p *pollTask) buildBrief() pipeline.Brief {
 	var b pipeline.Brief
 	b.TaskID = int64(p.Task.TaskID)
 	b.Mode = p.Task.Mode
+	b.Kind = p.Task.Kind
 	b.ProjectID = int64(p.Task.ProjectID)
 	b.ProjectName = p.Project.Name
 	b.Description = p.Project.Description
@@ -147,6 +149,8 @@ func execTask(p *pollTask) *pipeline.Result {
 			"logs":      inc.Logs,
 			"traffic":   inc.Traffic,
 			"knowledge": inc.Knowledge,
+			// 探索图写回（record_fact/submit_intent 与发现自动建节点；seq 跨批对齐）
+			"graph": inc.Graph,
 			// 运行中被改过状态、补充过步骤或说明的发现（尽力而为；收尾有全量对账兜底）
 			"finding_updates": inc.FindingUpdates,
 		}

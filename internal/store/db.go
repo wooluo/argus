@@ -117,6 +117,8 @@ func migrate(db *sql.DB) error {
 	for _, stmt := range alters {
 		_, _ = db.Exec(stmt)
 	}
+	// 指纹索引：列存在（新库 migrations 或上面的补列）之后建。幂等。
+	_, _ = db.Exec(findingFpIndex)
 	// 数据修复（幂等）：资产的 detail 曾被写成空串——不是合法 JSON，接口把
 	// 整个资产列表转成 JSON 时失败、响应体为空，资产中心整页空白。
 	if _, err := db.Exec(`UPDATE assets SET detail='{}' WHERE detail=''`); err != nil {
@@ -128,13 +130,25 @@ func migrate(db *sql.DB) error {
 var alters = []string{
 	`ALTER TABLE tasks ADD COLUMN continue_from INTEGER NOT NULL DEFAULT 0`,
 	`ALTER TABLE tasks ADD COLUMN retries INTEGER NOT NULL DEFAULT 0`, // 看门狗重排次数
+	// 任务类型预设（pipeline/kinds.go）：general/osint/network/code，空=general
+	`ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT ''`,
+	// 折算后的任务花费（美元；settings pricing 价格表 × tokens_by_model），
+	// NULL = 未配置价格表、未折算
+	`ALTER TABLE tasks ADD COLUMN cost REAL`,
 	`ALTER TABLE nodes ADD COLUMN host TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE nodes ADD COLUMN last_deploy TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE nodes ADD COLUMN tunnel_ssh TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE nodes ADD COLUMN ssh_conf TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE nodes ADD COLUMN tools TEXT NOT NULL DEFAULT ''`,    // 节点心跳上报的工具状态 JSON
 	`ALTER TABLE nodes ADD COLUMN tools_at TEXT NOT NULL DEFAULT ''`, // 最近一次上报时间
+	// 发现指纹（类别+资产+端点三轴 SHA-256，tools.FindingFingerprint）：
+	// 「同名+同目标」之外的第二层去重键；空 = 轴不全，回退精确去重
+	`ALTER TABLE findings ADD COLUMN fingerprint TEXT NOT NULL DEFAULT ''`,
+	// 逐字证据校验结果：verbatim / normalized / 空（未命中或外部工具输出）
+	`ALTER TABLE findings ADD COLUMN proof TEXT NOT NULL DEFAULT ''`,
 }
+
+var findingFpIndex = `CREATE INDEX IF NOT EXISTS idx_findings_fp ON findings(project_id, fingerprint)`
 
 var migrations = []string{
 	`CREATE TABLE IF NOT EXISTS projects (
@@ -299,6 +313,52 @@ var migrations = []string{
 	)`,
 	`INSERT OR IGNORE INTO settings(key, value) VALUES ('llm', '{}')`,
 	`INSERT OR IGNORE INTO settings(key, value) VALUES ('auth', '{}')`,
+
+	// ---- 探索图（ARTEX 双图架构的探索图侧：结构化血缘，一等数据存储） ----
+	// 节点：任务推理链上的 goal/intent/fact/finding/hint，payload 存 JSON 正文。
+	// agent 经写回工具（record_fact/submit_intent）与发现入库自动创建 finding
+	// 节点；引擎侧（读图派发）是后续演进，表结构预留 state/priority。
+	// seq 是节点侧的全局写回序号（跨增量批次对齐 Parents 引用；唯一约束兜底
+	// progress/最终结果间的双发窗口）。
+	`CREATE TABLE IF NOT EXISTS graph_nodes (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		project_id INTEGER NOT NULL,
+		task_id INTEGER NOT NULL,
+		seq INTEGER NOT NULL DEFAULT 0,
+		kind TEXT NOT NULL,                      -- intent/fact/finding/hint/goal
+		payload TEXT NOT NULL DEFAULT '{}',      -- JSON：{text, finding_id...}
+		state TEXT NOT NULL DEFAULT 'done',      -- open/done/blocked/stopped
+		origin TEXT NOT NULL DEFAULT 'agent',    -- agent/tool/operator
+		created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_graph_nodes_task ON graph_nodes(task_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_graph_nodes_kind ON graph_nodes(task_id, kind)`,
+	`CREATE UNIQUE INDEX IF NOT EXISTS idx_graph_nodes_seq ON graph_nodes(task_id, seq)`,
+	// 边：血缘关系。rel 按「指向的子节点类型」确定——intent←spawns、
+	// fact←derived_from、finding←yields、hint←derived_from。
+	`CREATE TABLE IF NOT EXISTS graph_edges (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		project_id INTEGER NOT NULL,
+		task_id INTEGER NOT NULL,
+		from_id INTEGER NOT NULL,
+		rel TEXT NOT NULL DEFAULT 'derived_from',
+		to_id INTEGER NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_graph_edges_task ON graph_edges(task_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_graph_edges_to ON graph_edges(to_id)`,
+	`CREATE UNIQUE INDEX IF NOT EXISTS idx_graph_edges_unique ON graph_edges(task_id, from_id, rel, to_id)`,
+	// 锚点：探索节点 ↔ 资产的关联（哪个意图/事实/发现摸过哪个资产），资产
+	// 测试覆盖度由此算出。资产解析不到时 asset_id=0、原文留 asset_value。
+	`CREATE TABLE IF NOT EXISTS graph_anchors (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		project_id INTEGER NOT NULL,
+		task_id INTEGER NOT NULL,
+		node_id INTEGER NOT NULL,
+		asset_id INTEGER NOT NULL DEFAULT 0,
+		asset_value TEXT NOT NULL DEFAULT ''
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_graph_anchors_node ON graph_anchors(node_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_graph_anchors_asset ON graph_anchors(project_id, asset_id)`,
 }
 
 // GetSetting 读 settings 表；不存在返回空串。

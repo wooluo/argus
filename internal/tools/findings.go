@@ -55,13 +55,30 @@ func (ReportFindingTool) Execute(ctx context.Context, args map[string]any, tc *C
 		Source:   "agent",
 		Status:   status,
 	}
+	// 三轴指纹 + 逐字证据校验（finding_fp.go）：指纹用于节点/server 双端归并
+	// 改名重复上报；proof 记录证据强度，随发现入库在报告里展示。
+	f.Fingerprint = FindingFingerprint(f)
+	proof := tc.VerifyEvidence(f.Evidence)
+	f.Proof = proof
 	fid, err := tc.Reporter.SaveFinding(ctx, f)
 	if err != nil {
 		return "", err
 	}
+	proofNote := ""
+	switch proof {
+	case "verbatim":
+		proofNote = "证据已逐字命中最近录制的响应原文（proof=verbatim）。"
+	case "normalized":
+		proofNote = "证据经空白归一后命中响应原文（proof=normalized）。"
+	default:
+		proofNote = "⚠ 证据未在最近录制的 HTTP 响应原文中命中（proof 为空）。" +
+			"若证据来自 kali/nuclei 等外部工具输出属正常；若来自 http_fetch 的响应，" +
+			"请核对摘录是否为真实回显——编造或臆测的证据会在报告里失去证明强度标注。"
+	}
 	return MustJSON(map[string]any{
-		"ok": true, "finding_id": fid,
-		"note": "已入库（同名同目标只保留一条）。接下来用 finding_step 记录利用链步骤、update_finding 更新状态",
+		"ok": true, "finding_id": fid, "proof": proof,
+		"note": "已入库（同名同目标或同指纹只保留一条）。" + proofNote +
+			"接下来用 finding_step 记录利用链步骤、update_finding 更新状态",
 	}), nil
 }
 

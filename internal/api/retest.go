@@ -102,6 +102,7 @@ func (r *retestReporter) SaveFinding(context.Context, tools.Finding) (int64, err
 func (r *retestReporter) UpdateFinding(context.Context, int64, map[string]any) error    { return nil }
 func (r *retestReporter) SaveKnowledge(context.Context, tools.Knowledge) error          { return nil }
 func (r *retestReporter) SearchKnowledge(context.Context, string, int) []map[string]any { return nil }
+func (r *retestReporter) AddGraphNode(context.Context, tools.GraphNode) (int64, error)  { return 0, nil }
 func (r *retestReporter) Log(context.Context, string, string, string)                   {}
 func (r *retestReporter) LLMDesc() string                                               { return "retest" }
 

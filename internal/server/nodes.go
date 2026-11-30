@@ -277,8 +277,8 @@ func (n *NodeAPI) Poll(w http.ResponseWriter, r *http.Request) {
 	}
 	var t store.Task
 	var finishedAt, assignedAt sql.NullString
-	err = n.DB.QueryRow(`SELECT id,project_id,name,status,mode,current_stage,tokens,message,node_id,created_at,finished_at,assigned_at FROM tasks WHERE id=?`, taskID).
-		Scan(&t.ID, &t.ProjectID, &t.Name, &t.Status, &t.Mode, &t.CurrentStage, &t.Tokens, &t.Message, &t.NodeID, &t.CreatedAt, &finishedAt, &assignedAt)
+	err = n.DB.QueryRow(`SELECT id,project_id,name,status,mode,kind,current_stage,tokens,message,node_id,created_at,finished_at,assigned_at FROM tasks WHERE id=?`, taskID).
+		Scan(&t.ID, &t.ProjectID, &t.Name, &t.Status, &t.Mode, &t.Kind, &t.CurrentStage, &t.Tokens, &t.Message, &t.NodeID, &t.CreatedAt, &finishedAt, &assignedAt)
 	if err != nil {
 		jerr(w, 500, err.Error())
 		return
@@ -693,13 +693,15 @@ func (n *NodeAPI) ReportResult(w http.ResponseWriter, r *http.Request) {
 		// 发现的三种形态：新增 / 运行中的状态更新 / 最终结果的全量对账（见 upsertFinding）
 		FindingUpdates json.RawMessage `json:"finding_updates"`
 		FindingUpserts json.RawMessage `json:"finding_upserts"`
+		// 探索图写回（record_fact/submit_intent 与发现自动建节点）
+		Graph json.RawMessage `json:"graph"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.TaskID == 0 {
 		jerr(w, 422, "task_id required")
 		return
 	}
 	if err := n.persistNodeBatch(req.TaskID, req.Findings, req.Assets, req.Logs, req.Traffic,
-		req.Knowledge, req.FindingUpdates, req.FindingUpserts); err != nil {
+		req.Knowledge, req.FindingUpdates, req.FindingUpserts, req.Graph); err != nil {
 		jerr(w, 500, err.Error())
 		return
 	}
@@ -715,6 +717,10 @@ func (n *NodeAPI) ReportResult(w http.ResponseWriter, r *http.Request) {
 		}
 		if b, err := json.Marshal(tokens); err == nil {
 			_, _ = n.DB.Exec(`UPDATE tasks SET tokens=? WHERE id=?`, string(b), req.TaskID)
+		}
+		// 成本折算（settings pricing 价格表）：未配置价格表落 NULL
+		if cost := taskCost(loadPricing(n.DB), req.TokensByModel, req.Tokens); cost != nil {
+			_, _ = n.DB.Exec(`UPDATE tasks SET cost=? WHERE id=?`, cost, req.TaskID)
 		}
 	}
 	status := req.Status
@@ -752,11 +758,12 @@ func (n *NodeAPI) ReportResult(w http.ResponseWriter, r *http.Request) {
 
 // NodeBatch: Progress / ReportResult 共用的批量落库。
 func (n *NodeAPI) persistNodeBatch(taskID int64, findings, assets, logs, traffic, knowledge,
-	findingUpdates, findingUpserts any) error {
+	findingUpdates, findingUpserts, graph any) error {
 	// 各参数为匿名结构切片，走 JSON 重编码最省事
 	buf, _ := json.Marshal(map[string]any{
 		"findings": findings, "assets": assets, "logs": logs, "traffic": traffic,
-		"knowledge": knowledge, "finding_updates": findingUpdates, "finding_upserts": findingUpserts,
+		"knowledge": knowledge, "finding_updates": findingUpdates,
+		"finding_upserts": findingUpserts, "graph": graph,
 	})
 	var req struct {
 		Findings       []nodeFinding `json:"findings"`
@@ -781,6 +788,7 @@ func (n *NodeAPI) persistNodeBatch(taskID int64, findings, assets, logs, traffic
 			SourceTool      string `json:"source_tool"`
 		} `json:"traffic"`
 		Knowledge []api.KnowledgeIn `json:"knowledge"`
+		Graph     []tools.GraphNode `json:"graph"`
 	}
 	_ = json.Unmarshal(buf, &req)
 	var projectID int64
@@ -831,12 +839,117 @@ func (n *NodeAPI) persistNodeBatch(taskID int64, findings, assets, logs, traffic
 			SELECT project_id,?,?,?,?,?,?,? FROM tasks WHERE id=?`,
 			taskID, t.Method, t.URL, t.RequestBody, t.Status, t.ResponseSnippet, t.SourceTool, taskID)
 	}
+	// 探索图写回：节点序号全局对齐（Seq），锚点解析资产 id——放在资产落库
+	// 之后，同批次回流的资产也能被锚定
+	if len(req.Graph) > 0 {
+		if err := n.persistGraph(taskID, projectID, req.Graph); err != nil {
+			return err
+		}
+	}
 	stages := make([]string, len(req.Logs))
 	for i, l := range req.Logs {
 		stages[i] = l.Stage
 	}
 	n.advanceStage(taskID, stages)
 	return nil
+}
+
+// persistGraph 探索图批量落库。节点按 Seq 全局对齐——progress 分批上报时每批
+// 只带未确认的尾部，Parents 引用的编号必须跨批解析；(task_id,seq) 唯一约束
+// 兜底「flush 成功但节点没收到确认、最终结果重发」的双发窗口。rel 按「子节点
+// 类型」定：intent←spawns（父开启子方向）、intent 父→fact 为 yields、intent
+// 父→finding 为 proves，其余 derived_from。锚点资产解析不到时 asset_id=0、原文留档。
+func (n *NodeAPI) persistGraph(taskID, projectID int64, nodes []tools.GraphNode) error {
+	type nodeKindSeq struct {
+		id   int64
+		kind string
+	}
+	bySeq := map[int64]nodeKindSeq{}
+	for _, g := range nodes {
+		if g.Seq <= 0 {
+			continue
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"text": g.Text, "finding_id": g.FindingID,
+		})
+		state := g.State
+		if state == "" {
+			state = "done"
+		}
+		res, err := n.DB.Exec(`INSERT OR IGNORE INTO graph_nodes(project_id,task_id,seq,kind,payload,state,origin)
+			VALUES(?,?,?,?,?,?,'agent')`, projectID, taskID, g.Seq, g.Kind, string(payload), state)
+		if err != nil {
+			return err
+		}
+		if rowsAffected(res) == 0 {
+			// 该 seq 已在早前的 progress 批次落过库，只补锚点/边即可
+			var id int64
+			if err := n.DB.QueryRow(`SELECT id FROM graph_nodes WHERE task_id=? AND seq=?`,
+				taskID, g.Seq).Scan(&id); err == nil {
+				bySeq[g.Seq] = nodeKindSeq{id: id, kind: g.Kind}
+			}
+			continue
+		}
+		id, _ := res.LastInsertId()
+		bySeq[g.Seq] = nodeKindSeq{id: id, kind: g.Kind}
+		for _, a := range g.Assets {
+			av := strings.TrimSpace(a)
+			if av == "" {
+				continue
+			}
+			var assetID int64
+			_ = n.DB.QueryRow(`SELECT id FROM assets WHERE project_id=? AND value=? ORDER BY id LIMIT 1`,
+				projectID, av).Scan(&assetID)
+			if _, err := n.DB.Exec(`INSERT INTO graph_anchors(project_id,task_id,node_id,asset_id,asset_value)
+				VALUES(?,?,?,?,?)`, projectID, taskID, id, assetID, av); err != nil {
+				return err
+			}
+		}
+	}
+	for _, g := range nodes {
+		child, ok := bySeq[g.Seq]
+		if !ok {
+			continue
+		}
+		for _, p := range g.Parents {
+			parent, ok := bySeq[p]
+			if !ok {
+				// 父节点在早前的批次落库：按 (task_id, seq) 查库解析
+				var id int64
+				var kind string
+				if err := n.DB.QueryRow(`SELECT id, kind FROM graph_nodes WHERE task_id=? AND seq=?`,
+					taskID, p).Scan(&id, &kind); err != nil {
+					continue // 引用了不存在的序号：跳过，不让一条悬空引用卡住整批
+				}
+				parent = nodeKindSeq{id: id, kind: kind}
+			}
+			if parent.id == child.id {
+				continue
+			}
+			if _, err := n.DB.Exec(`INSERT OR IGNORE INTO graph_edges(project_id,task_id,from_id,rel,to_id)
+				VALUES(?,?,?,?,?)`, projectID, taskID, parent.id, edgeRel(parent.kind, child.kind), child.id); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// edgeRel 由（父类型，子类型）定血缘关系名。方向统一父→子（上游→下游）：
+// spawns 只表达「开启子方向」（goal/intent → intent）；fact → intent 是由
+// 事实推导出的新意图（derived_from）；intent → fact 是产出（yields）；
+// intent → finding 是证明（proves）。
+func edgeRel(parentKind, childKind string) string {
+	switch {
+	case childKind == "intent" && (parentKind == "goal" || parentKind == "intent"):
+		return "spawns"
+	case childKind == "fact" && parentKind == "intent":
+		return "yields"
+	case childKind == "finding" && (parentKind == "intent" || parentKind == "fact"):
+		return "proves"
+	default:
+		return "derived_from"
+	}
 }
 
 // nodeFinding 节点回传的一条发现（含利用链步骤；与 pipeline.Finding 同形）。
@@ -848,7 +961,11 @@ type nodeFinding struct {
 	Evidence string `json:"evidence"`
 	PoC      string `json:"poc"`
 	Status   string `json:"status"`
-	Steps    []struct {
+	// Fingerprint 节点算的三轴指纹（server 侧重新计算比对，不信任传输值）。
+	Fingerprint string `json:"fingerprint,omitempty"`
+	// Proof 逐字证据校验结果（verbatim/normalized/空）。
+	Proof string `json:"proof,omitempty"`
+	Steps []struct {
 		Note       string `json:"note"`
 		Request    string `json:"request"`
 		Response   string `json:"response"`
@@ -856,18 +973,30 @@ type nodeFinding struct {
 	} `json:"steps"`
 }
 
-// upsertFinding 按（项目、名称、目标）落一条发现：不存在则插入（严重度、状态
-// 取节点上报值）；已存在则以后来的为准更新严重度/详情/证据/PoC/状态（空值
-// 不覆盖），并整体替换其利用链步骤。
+// upsertFinding 按（项目、名称、目标）落一条发现；「名称+目标」未命中且三轴
+// 指纹命中时按指纹归并（同一漏洞改个说法再报不堆重复条目）。不存在则插入
+// （严重度、状态取节点上报值）；已存在则以后来的为准更新严重度/详情/证据/
+// PoC/状态（空值不覆盖），并整体替换其利用链步骤。
+//
+// 指纹由 server 用 tools.FindingFingerprint 现算——不信任节点传输值，两端
+// 同一实现保证键一致。指纹轴不全（空串）时只走「名称+目标」精确匹配。
 //
 // 原先只有「不存在才插入」一条路：节点随后标记的「确认 / 误报」与补充的步骤
 // 永远到不了 server（阶段模式的「AI 验证」阶段因此形同虚设），插入时也没写
 // status；且发现已存在时照样取 LastInsertId——单连接下拿到的是这条连接上一次
 // 成功插入的任意行，步骤被挂到了错误的发现上。
 func (n *NodeAPI) upsertFinding(projectID int64, f nodeFinding) error {
+	fp := tools.FindingFingerprint(tools.Finding{
+		Name: f.Name, Target: f.Target, Detail: f.Detail, Evidence: f.Evidence, PoC: f.PoC,
+	})
 	var id int64
 	err := n.DB.QueryRow(`SELECT id FROM findings WHERE project_id=? AND name=? AND target=?`,
 		projectID, f.Name, f.Target).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) && fp != "" {
+		// 指纹归并：同项目同指纹视为同一条（改名/改措辞的重复上报）
+		err = n.DB.QueryRow(`SELECT id FROM findings WHERE project_id=? AND fingerprint=?`,
+			projectID, fp).Scan(&id)
+	}
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		sev, status := f.Severity, f.Status
@@ -877,9 +1006,9 @@ func (n *NodeAPI) upsertFinding(projectID int64, f nodeFinding) error {
 		if status == "" {
 			status = "pending"
 		}
-		res, err := n.DB.Exec(`INSERT INTO findings(project_id,name,severity,target,detail,evidence,poc,status,source)
-			VALUES(?,?,?,?,?,?,?,?,'node')`,
-			projectID, f.Name, sev, f.Target, f.Detail, f.Evidence, f.PoC, status)
+		res, err := n.DB.Exec(`INSERT INTO findings(project_id,name,severity,target,detail,evidence,poc,status,source,fingerprint,proof)
+			VALUES(?,?,?,?,?,?,?,?,'node',?,?)`,
+			projectID, f.Name, sev, f.Target, f.Detail, f.Evidence, f.PoC, status, fp, f.Proof)
 		if err != nil {
 			return err
 		}
@@ -890,8 +1019,10 @@ func (n *NodeAPI) upsertFinding(projectID int64, f nodeFinding) error {
 		if _, err := n.DB.Exec(`UPDATE findings SET
 			severity=COALESCE(NULLIF(?,''),severity), detail=COALESCE(NULLIF(?,''),detail),
 			evidence=COALESCE(NULLIF(?,''),evidence), poc=COALESCE(NULLIF(?,''),poc),
-			status=COALESCE(NULLIF(?,''),status) WHERE id=?`,
-			f.Severity, f.Detail, f.Evidence, f.PoC, f.Status, id); err != nil {
+			status=COALESCE(NULLIF(?,''),status),
+			fingerprint=CASE WHEN fingerprint='' THEN ? ELSE fingerprint END,
+			proof=COALESCE(NULLIF(?,''),proof) WHERE id=?`,
+			f.Severity, f.Detail, f.Evidence, f.PoC, f.Status, fp, f.Proof, id); err != nil {
 			return err
 		}
 		if _, err := n.DB.Exec(`DELETE FROM finding_steps WHERE finding_id=?`, id); err != nil {
@@ -976,6 +1107,7 @@ func (n *NodeAPI) Progress(w http.ResponseWriter, r *http.Request) {
 		} `json:"traffic"`
 		Knowledge      []api.KnowledgeIn `json:"knowledge"`
 		FindingUpdates json.RawMessage   `json:"finding_updates"` // 运行中被更新过的发现
+		Graph          json.RawMessage   `json:"graph"`           // 探索图写回
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.TaskID == 0 {
 		jerr(w, 422, "task_id required")
@@ -983,7 +1115,7 @@ func (n *NodeAPI) Progress(w http.ResponseWriter, r *http.Request) {
 	}
 	// 进度上报不做全量对账：finding_upserts 留空（仅最终结果携带）
 	if err := n.persistNodeBatch(req.TaskID, req.Findings, req.Assets, req.Logs, req.Traffic,
-		req.Knowledge, req.FindingUpdates, nil); err != nil {
+		req.Knowledge, req.FindingUpdates, nil, req.Graph); err != nil {
 		jerr(w, 500, err.Error())
 		return
 	}

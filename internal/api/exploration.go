@@ -313,6 +313,12 @@ func (a *API) ExplorationGraph(w http.ResponseWriter, r *http.Request) {
 		respondErr(w, 500, err.Error())
 		return
 	}
+	// 结构化探索图优先：有写回数据（record_fact/submit_intent/发现自动建节点）
+	// 的任务直接渲染真实血缘；老任务（无写回）保持 agent_logs 推导不动
+	if a.storedGraphNodeCount(id) > 0 {
+		a.renderStoredGraph(w, id, status)
+		return
+	}
 	logs, err := a.queryAgentLogs(id)
 	if err != nil {
 		respondErr(w, 500, err.Error())

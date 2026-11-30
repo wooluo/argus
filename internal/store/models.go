@@ -98,6 +98,7 @@ type Task struct {
 	Name         string  `json:"name"`
 	Status       string  `json:"status"`
 	Mode         string  `json:"mode"`
+	Kind         string  `json:"kind"` // 任务类型预设（general/osint/network/code），空=general
 	CurrentStage string  `json:"current_stage"`
 	Tokens       RawJSON `json:"tokens"`
 	StagesDone   RawJSON `json:"stages_done"`
@@ -107,6 +108,8 @@ type Task struct {
 	FinishedAt   any     `json:"finished_at"`
 	NodeID       int     `json:"node_id"`
 	AssignedAt   any     `json:"assigned_at"`
+	// Cost 折算后的任务花费（美元）；nil = 未配置价格表未折算
+	Cost any `json:"cost,omitempty"`
 	// IsLive 运行时计算（非 DB 列）：pull 架构下 pending/assigned/running 均为
 	// 在途（蓝本 is_live 契约，前端启停按钮依赖）。
 	IsLive bool `json:"is_live"`
@@ -163,6 +166,10 @@ type Finding struct {
 	ReadAt    any    `json:"read_at"`
 	Source    string `json:"source"`
 	CreatedAt string `json:"created_at"`
+	// Proof 逐字证据校验结果：verbatim（证据逐字命中响应原文）/ normalized
+	// （空白归一后命中）/ 空（未命中或来自外部工具输出）。发现页与报告按
+	// 证明强度标注，空不代表误报。
+	Proof string `json:"proof,omitempty"`
 	// Unread 未读标记（蓝本契约：read_at is None；发现页徽标/已读逻辑依赖）
 	Unread bool `json:"unread"`
 }

@@ -84,6 +84,7 @@ Agent 侦察阶段自主检索目标公网暴露资产（被动测绘，零目�
 | `ARGUS_DATA` | `./data` | 数据目录（SQLite + 设置 + 日志） |
 | `ARGUS_LOG` | `<数据目录>/argus-server.log` | server 日志文件，终端照常输出；设为 `off` 关闭 |
 | `ARGUS_TOKEN` | 空 | 管理 token（启用 API 鉴权） |
+| `ARGUS_SIM` | 空 | **演练模式**（`1`/`true`/`on`）：LLM 层罐头回放，不调用模型、不发网络请求，跑通全链路用于演示/录屏/CI |
 | `ARGUS_STATIC` | 内嵌 | 前端静态目录（默认用内嵌 dist） |
 | `ARGUS_RELEASE_REPO` | `wooluo/argus` | 「GitHub 下载」部署节点时的默认 Release 仓库（fork 部署改这里） |
 | `ARGUS_TASK_MAX_MINUTES` | 空 | 单任务运行上限（分钟），到点看门狗代停；设置页 `limits.max_task_minutes` 优先 |
@@ -117,7 +118,7 @@ Agent 侦察阶段自主检索目标公网暴露资产（被动测绘，零目�
 │   ├── pipeline/       自主/阶段模式 + 任务后复盘 + 自适应预算
 │   ├── scope/          授权范围护栏（域名/IP/CIDR + allow_hosts）
 │   ├── store/          SQLite + 覆盖率测度
-│   ├── tools/          35 个内置工具（FOFA/nuclei/payload_search/...）
+│   ├── tools/          37 个内置工具（FOFA/nuclei/payload_search/record_fact/...）
 │   └── ui/             前端构建产物（内嵌托管）
 └── go.mod              纯 Go 依赖（chi + modernc/sqlite，无 CGO）
 ```
@@ -160,7 +161,7 @@ Agent 侦察阶段自主检索目标公网暴露资产（被动测绘，零目�
 
 本仓库是 [wooluo/AutoPentest](https://github.com/wooluo/AutoPentest) 的 Go 重构，功能对齐：
 
-- ✅ 全部 35 个内置工具 + FOFA + 泛解析过滤 + 响应折叠 + 防空转双闸
+- ✅ 全部 37 个内置工具 + FOFA + 泛解析过滤 + 响应折叠 + 防空转双闸
 - ✅ 知识迭代（保存/BM25 检索/任务后复盘）+ 覆盖率测度 + 探索图
 - ✅ 代理体系（出站/测试流量/AIMD）+ WAF 识别 + 证明回调白名单
 - 🌟 **架构升级**：单二进制部署 / 分布式节点（NAT 友好）/ 纯 Go 无 CGO 交叉编译
@@ -171,6 +172,36 @@ Agent 侦察阶段自主检索目标公网暴露资产（被动测绘，零目�
 go build ./...     # 编译
 go test ./...      # 测试
 ```
+
+## 任务类型（Task Kind）
+
+创建任务时可选类型预设（`POST /api/projects/{id}/tasks` 的 `kind` 字段），每种类型 = 工具子集 + 专属提示词：
+
+| kind | 定位 | 裁剪 |
+|---|---|---|
+| `general`（默认） | Web 渗透全量 | 无裁剪 |
+| `osint` | **纯被动情报**（FOFA / crt.sh / 公开仓库） | 收起一切主动探测工具——零目标请求的合规情报任务 |
+| `network` | 网络层（主机/端口/服务/CVE 比对） | 收起 Web 深扫描（nuclei/sqlmap/爬虫/目录爆破） |
+| `code` | 源代码审计（依赖漏洞/硬编码凭据/注入 sink） | 收起目标探测工具，发现映射到文件:行 |
+
+写回与沉淀工具（report_finding / finding_step / record_fact / submit_intent / knowledge_*）在所有类型下可用。
+
+## 报告导出
+
+`GET /api/projects/{id}/report/export?format=…`：`md` / `html` / `txt` / `docx` 之外，新增 **`sarif`**（SARIF 2.1.0，误报剔除、pending 标 `needs_review`，可直接进 GitHub Code Scanning 与企业扫描器）与 **`json`**（项目 + 发现 + 资产统计的结构化打包）。SARIF/JSON 从发现库直接构建，没生成过 LLM 报告也能导。
+
+## 成本折算（可选）
+
+设置页 `pricing` 键（JSON，每百万 token 美元价）：`{"glm-4.7": {"prompt_per_m": 1, "completion_per_m": 4}, "default": {...}}`。任务收尾按 `tokens_by_model` 逐模型最长前缀匹配折算（未命中模型回落 `default` 单价），写入任务的 `cost` 字段；未配置价格表则留空。
+
+## 本地靶场演练
+
+```bash
+docker compose -f docker-compose.targets.yml up -d
+# DVWA :8081 · Juice Shop :3000 · WebGoat :8082（全部只监听回环）
+```
+
+演示、回归测试、录屏三用；配合 `ARGUS_SIM=1` 演练模式可以零流量跑通全链路。详见 [docs/PRACTICE.md](docs/PRACTICE.md)。
 
 ## 免责声明
 

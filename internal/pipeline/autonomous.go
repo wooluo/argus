@@ -39,7 +39,7 @@ func runAutonomous(ctx context.Context, b Brief, tc *tools.Context, rep *memRepo
 		FinishReview: makeFinishReviewer(b, rep, rc.review), // 收工前独立审查盲区（「审查与核验」的模型）
 		Deadline:     tb.Deadline,                           // 临近强制结束前提醒收敛
 		WrapUpLead:   tb.lead(),
-	}, tools.All(), tc)
+	}, toolsForKind(b.Kind), tc)
 
 	final, err := a.Run(ctx, system, brief)
 	if err != nil {
@@ -81,7 +81,7 @@ func runAutonomous(ctx context.Context, b Brief, tc *tools.Context, rep *memRepo
 
 // autonomousBrief 自主模式任务书（移植 _autonomous_brief）。
 func autonomousBrief(b Brief, tb timeBudget) (system, brief string) {
-	system = AUTONOMOUS_SYSTEM_PROMPT + SAFETY_RULES
+	system = AUTONOMOUS_SYSTEM_PROMPT + kindPromptBlock(b.Kind) + SAFETY_RULES
 	ips, domains := classifyScope(b)
 	var envLines []string
 	envLines = append(envLines, "- 授权范围: "+scopeDescOf(b))

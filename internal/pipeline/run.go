@@ -26,6 +26,7 @@ func (m *memReporter) snapshot() Result {
 		Assets:   append([]Asset(nil), m.res.Assets...),
 		Logs:     append([]LogItem(nil), m.res.Logs...),
 		Traffic:  append([]TrafficItem(nil), m.res.Traffic...),
+		Graph:    append([]tools.GraphNode(nil), m.res.Graph...),
 	}
 }
 
@@ -107,7 +108,7 @@ func Run(ctx context.Context, b Brief, onFlush func(Result) error) *Result {
 	rep.mu.Lock()
 	res.Reported.Findings, res.Reported.Assets = rep.sentF, rep.sentA
 	res.Reported.Logs, res.Reported.Traffic = rep.sentL, rep.sentT
-	res.Reported.Knowledge = rep.sentK
+	res.Reported.Knowledge, res.Reported.Graph = rep.sentK, rep.sentG
 	rep.mu.Unlock()
 	// 自我迭代：任务完成后自动复盘（尽力而为，失败不影响结果）
 	reflectAfterRun(ctx, b, res, rep, rc.aux)

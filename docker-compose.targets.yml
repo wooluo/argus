@@ -1,0 +1,31 @@
+# 本地练习靶场：演示、回归测试与录屏三用。全部容器只监听本机回环。
+#
+#   docker compose -f docker-compose.targets.yml up -d
+#   → DVWA       http://127.0.0.1:8081   （admin / password，首次访问点 Create/Reset Database）
+#   → Juice Shop http://127.0.0.1:3000
+#   → WebGoat    http://127.0.0.1:8082/WebGoat （guest / guest，登录后自建用户）
+#
+# 配套示例任务书见 docs/PRACTICE.md。仅对这三个本地靶场发起测试，切勿指向
+# 未获授权的目标。
+
+services:
+  dvwa:
+    image: vulnerables/web-dvwa:latest
+    ports:
+      - "127.0.0.1:8081:80"
+    restart: unless-stopped
+
+  juice-shop:
+    image: bkimminich/juice-shop:latest
+    ports:
+      - "127.0.0.1:3000:3000"
+    restart: unless-stopped
+
+  webgoat:
+    image: webgoat/webgoat:latest
+    ports:
+      - "127.0.0.1:8082:8080"
+    environment:
+      # 关闭 TLS 校验提示等交互噪音，保持最小化
+      - WEBGOAT_PORT=8080
+    restart: unless-stopped

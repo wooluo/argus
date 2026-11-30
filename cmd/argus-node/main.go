@@ -130,6 +130,7 @@ func pollAndRun() bool {
 		"logs":      res.Logs[minInt(res.Reported.Logs, len(res.Logs)):],
 		"traffic":   res.Traffic[minInt(res.Reported.Traffic, len(res.Traffic)):],
 		"knowledge": res.Knowledge[minInt(res.Reported.Knowledge, len(res.Knowledge)):],
+		"graph":     res.Graph[minInt(res.Reported.Graph, len(res.Graph)):],
 		// 发现全量对账：server 按「项目 + 名称 + 目标」插入或更新，运行中被标记的
 		//「确认 / 误报」与补充的利用链步骤以任务结束时的最终状态为准（幂等，重发无副作用）
 		"finding_upserts": res.Findings,

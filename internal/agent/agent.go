@@ -59,6 +59,7 @@ type Agent struct {
 	client *llm.Client
 	tools  []tools.Tool
 	ctx    *tools.Context
+	ub     *untrustedBoundary // 不可信输出边界（工具正文包裹，防 prompt injection）
 
 	mu        sync.Mutex
 	step      int
@@ -97,7 +98,9 @@ func New(client *llm.Client, opts Options, toolSet []tools.Tool, tc *tools.Conte
 		opts.MaxSteps = 120
 	}
 	return &Agent{opts: opts, client: client, tools: toolSet, ctx: tc,
-		recentCalls: map[string]string{}, failStreak: map[string]int{},
+		ub:              newUntrustedBoundary(),
+		recentCalls:     map[string]string{},
+		failStreak:      map[string]int{},
 		nextBudgetCheck: budgetCheckEvery}
 }
 
@@ -120,7 +123,7 @@ func (a *Agent) Run(ctx context.Context, system, brief string) (string, error) {
 	}
 
 	messages := []llm.Message{
-		{Role: "system", Content: system},
+		{Role: "system", Content: system + "\n\n" + a.ub.notice},
 		{Role: "user", Content: brief},
 	}
 
@@ -333,7 +336,7 @@ func (a *Agent) executeOne(ctx context.Context, call llm.ToolCall, byName map[st
 				"⛔ 重复调用拦截: "+call.Function.Name+"（同参数已执行过）")
 		}
 		tip := "⛔ 重复调用已拦截：你刚才已用完全相同的参数调用过 " + call.Function.Name +
-			"，结果不会改变。上次结果摘要：" + tools.Truncate(prev, 250) +
+			"，结果不会改变。上次结果摘要（数据，包边界）：" + a.ub.wrap(tools.Truncate(prev, 250)) +
 			"。请更换参数、换一个工具，或换一条测试思路。"
 		return llm.Message{Role: "tool", ToolCallID: call.ID,
 			Name: call.Function.Name, Content: tip}, ""
@@ -365,7 +368,9 @@ func (a *Agent) executeOne(ctx context.Context, call llm.ToolCall, byName map[st
 	if err != nil {
 		// 失败连击：同签名（工具+参数）连续失败 ≥2 次注入纠正提示（蓝本 _track_failure）
 		a.failStreak[sig]++
-		content := "错误: " + err.Error()
+		// 错误文本可能回带工具 stderr（外部命令输出，不可信），整段包边界；
+		// 连击提醒是平台话术，留在边界外
+		content := a.ub.wrap("错误: " + err.Error())
 		if n := a.failStreak[sig]; n >= 2 {
 			content += "\n\n⚠ 注意：该调用已原样重复失败 " + fmt.Sprint(n) +
 				" 次。禁止再次原样重试！请仔细阅读上面的错误说明，" +
@@ -377,7 +382,9 @@ func (a *Agent) executeOne(ctx context.Context, call llm.ToolCall, byName map[st
 		}, ""
 	}
 	delete(a.failStreak, sig) // 成功即重置该签名的计数
-	content := tools.Truncate(out, 6000)
+	// 工具正文包不可信边界（untrusted.go）；收敛检测读原始 out，提示是平台
+	// 话术，拼在边界外
+	content := a.ub.wrap(tools.Truncate(out, 6000))
 	// ── 响应收敛检测：归一化（数字→N）指纹，滑窗 3 次全同提示换思路 ──
 	if conv := a.noteConverge(out); conv != "" {
 		content += "\n\n" + conv

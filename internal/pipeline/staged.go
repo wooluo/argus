@@ -26,7 +26,7 @@ func runStaged(ctx context.Context, b Brief, tc *tools.Context, rep *memReporter
 			res.Report = summary
 		} else {
 			system, brief := stagePrompts(stage, b, rep, tb)
-			toolSet := toolsForStage(stage)
+			toolSet := toolsForStageKind(stage, b.Kind) // 阶段 ∩ 任务类型裁剪
 			if len(toolSet) == 0 {
 				res.Status, res.Message = "failed", "阶段 "+stage+" 无可用工具"
 				return
@@ -87,7 +87,7 @@ func stagePrompts(stage string, b Brief, rep *memReporter, tb timeBudget) (syste
 		return strings.ReplaceAll(b.AgentPrompt, "%s", STAGE_NAMES[stage]) + "\n\n" + SAFETY_RULES,
 			stagedBrief(stage, b, rep, tb)
 	}
-	return fmt.Sprintf(STAGED_SYSTEM_PROMPT, STAGE_NAMES[stage]) + SAFETY_RULES,
+	return fmt.Sprintf(STAGED_SYSTEM_PROMPT, STAGE_NAMES[stage]) + kindPromptBlock(b.Kind) + SAFETY_RULES,
 		stagedBrief(stage, b, rep, tb)
 }
 

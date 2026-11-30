@@ -219,6 +219,11 @@ type ChatResp struct {
 // Chat 调用 chat/completions。失败分层：瞬时错误（网络/限流/5xx）按
 // RetryPolicy 退避重试并尊重 Retry-After；鉴权/额度/请求错误立即失败。
 func (c *Client) Chat(ctx context.Context, messages []Message, tools []ToolSpec, temperature float64) (*ChatResp, error) {
+	// 演练模式（ARGUS_SIM=1）：顶层拦截——不调用模型、不校验配置，全链路
+	// 罐头回放（演示/录屏/CI 冒烟），见 sim.go
+	if SimEnabled() {
+		return simChat(messages, tools), nil
+	}
 	cfg := c.provider.LLMConfig()
 	if cfg.BaseURL == "" {
 		return nil, &Error{Msg: "LLM 未配置 base_url", Kind: ErrBadRequest}
