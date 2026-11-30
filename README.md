@@ -74,6 +74,16 @@ export ARGUS_FOFA_KEY=your-key   # fofa.info 个人中心获取
 
 Agent 侦察阶段自主检索目标公网暴露资产（被动测绘，零目标请求），结果按授权范围分流标注。
 
+### OSINT 情报组（免 key，模块设计借鉴 OsintHunter）
+
+侦察阶段的被动情报工具，全部不需要 API key，不触碰目标（查询第三方公开数据源）：
+
+- `ip_intel`：地理/ASN/ISP + **Shodan InternetDB**（该 IP 的开放端口/CPE/已知 CVE）+ PTR
+- `email_intel`：MX 存在性、一次性域名识别、Gravatar 档案、**XposedOrNot 泄露库**（泄露邮箱 = 口令复用攻击路径）
+- `username_hunt`：别名族变体（点/下划线/缩写）× 主流平台存在性探测（GitHub/Reddit/HN/Mastodon API 确认，其余状态码推断）
+- `wayback_history`：Wayback CDX 历史测绘——已下线端点、带参数老接口、被遗忘路径
+- `doc_metadata`：FOCA 式文档元数据——目标域公开 pdf/office 里的内部作者/修改人/软件版本/内网邮箱（内部用户名 = 密码喷洒字典直接来源；支持 `source=wayback` 走档案副本零目标请求）
+
 ## 环境变量
 
 ### 服务器（argus-server）
@@ -118,7 +128,7 @@ Agent 侦察阶段自主检索目标公网暴露资产（被动测绘，零目�
 │   ├── pipeline/       自主/阶段模式 + 任务后复盘 + 自适应预算
 │   ├── scope/          授权范围护栏（域名/IP/CIDR + allow_hosts）
 │   ├── store/          SQLite + 覆盖率测度
-│   ├── tools/          38 个内置工具（FOFA/nuclei/payload_search/record_fact/graph_overview/...）
+│   ├── tools/          43 个内置工具（FOFA/nuclei/ip_intel/email_intel/wayback_history/doc_metadata/...）
 │   └── ui/             前端构建产物（内嵌托管）
 └── go.mod              纯 Go 依赖（chi + modernc/sqlite，无 CGO）
 ```
@@ -174,7 +184,7 @@ Agent 侦察阶段自主检索目标公网暴露资产（被动测绘，零目�
 
 本仓库是 [wooluo/AutoPentest](https://github.com/wooluo/AutoPentest) 的 Go 重构，功能对齐：
 
-- ✅ 全部 38 个内置工具 + FOFA + 泛解析过滤 + 响应折叠 + 防空转双闸
+- ✅ 全部 43 个内置工具 + FOFA + 泛解析过滤 + 响应折叠 + 防空转双闸
 - ✅ 知识迭代（保存/BM25 检索/任务后复盘）+ 覆盖率测度（锚点化：资产「已测」由探索方向锚定判定，流量命中兜底，节点标注 N 方向可回链）+ 探索图（结构化写回）
 - ✅ 代理体系（出站/测试流量/AIMD）+ WAF 识别 + 证明回调白名单
 - 🌟 **架构升级**：单二进制部署 / 分布式节点（NAT 友好）/ 纯 Go 无 CGO 交叉编译

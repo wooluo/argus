@@ -39,7 +39,9 @@ var STAGE_NAMES = map[string]string{
 // STAGE_TOOLS 阶段 → 可用工具名（原版各工具 stages 声明聚合）。
 var STAGE_TOOLS = map[string][]string{
 	"recon": {"host_discovery", "subfinder", "http_alive", "httpx_probe",
-		"osint_lookup", "fofa_search", "web_login", "http_fetch", "kali_exec", "kali_install",
+		"osint_lookup", "fofa_search", "wayback_history", "ip_intel", "email_intel",
+		"username_hunt", "doc_metadata",
+		"web_login", "http_fetch", "kali_exec", "kali_install",
 		"run_script", "knowledge_save", "knowledge_search", "knowledge_get", "msf_search",
 		"github_search", "github_fetch", "exploitdb_search", "record_fact", "submit_intent", "graph_overview"},
 	"mapping": {"host_discovery", "http_alive", "httpx_probe", "nmap_scan",

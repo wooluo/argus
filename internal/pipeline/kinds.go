@@ -39,12 +39,15 @@ var KINDS = map[string]KindDef{
 		// 不给任何对目标发请求的工具（http_*/kali_exec/host_discovery 等），
 		// 平台口径即「零目标请求」的合规情报任务。
 		Tools: append([]string{
-			"fofa_search", "osint_lookup",
+			"fofa_search", "osint_lookup", "wayback_history",
+			"ip_intel", "email_intel", "username_hunt",
 			"github_search", "github_fetch", "exploitdb_search",
 		}, kindCoreTools...),
 		Prompt: "## 任务类型：OSINT 情报收集（纯被动）\n" +
 			"本任务只做被动测绘与公开来源情报：FOFA 空间测绘、whois / crt.sh 证书" +
-			"透明记录、公开代码仓库与漏洞库检索。平台已收起一切主动探测工具——" +
+			"透明记录、Wayback 历史 URL、IP 画像（含 Shodan InternetDB）、邮箱泄露" +
+			"查询、用户名跨平台探测、公开代码仓库与漏洞库检索。平台已收起一切主动" +
+			"探测工具——" +
 			"不会也不应对目标发起任何请求。产出以资产画像、公网暴露面清单与可复用" +
 			"情报为主；发现的暴露配置 / 信息泄露用 report_finding 上报（severity " +
 			"从暴露风险判断）。用 record_fact / submit_intent 把情报脉络写进探索图。",
