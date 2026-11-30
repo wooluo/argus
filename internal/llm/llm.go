@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -66,6 +68,9 @@ type Config struct {
 	APIKey  string `json:"api_key"`
 	Model   string `json:"model"`
 	Proxy   string `json:"proxy"` // 可选：外网端点显式代理（http://host:port）
+	// Fallbacks 故障转移链（freellmapi 语义）：同模型 ID 的其它启用接入点
+	//（按模型池序）。瞬时错误重试穷尽 / 额度耗尽时切下一个，参数错误不切。
+	Fallbacks []Config `json:"fallbacks,omitempty"`
 }
 
 // Provider 负责提供当前配置；nil 时用 DefaultProvider。
@@ -73,12 +78,108 @@ type Provider interface {
 	LLMConfig() Config
 }
 
+// advancer 故障转移能力（可选实现）：Chat 穷尽重试后调 Advance 切下一个
+// 接入点；返回是否还有可用点。
+type advancer interface {
+	// Advance 标记当前接入点冷却并切到下一个可用点；返回 (原接入点, 新接入点, 是否切换成功)。
+	Advance() (string, string, bool)
+}
+
 type defaultProvider struct{ cfg Config }
 
 func (d *defaultProvider) LLMConfig() Config { return d.cfg }
 
-// DefaultProvider 固定配置（测试/无热更新场景）。
-func DefaultProvider(cfg Config) Provider { return &defaultProvider{cfg: cfg} }
+// DefaultProvider 固定配置（测试/无热更新场景）；配置带 Fallbacks 时自动
+// 包装成故障转移链（freellmapi「同模型多接入点组内 failover」语义）。
+func DefaultProvider(cfg Config) Provider {
+	if len(cfg.Fallbacks) > 0 {
+		chain := append([]Config{cfg}, cfg.Fallbacks...)
+		return newFailoverProvider(chain, nil)
+	}
+	return &defaultProvider{cfg: cfg}
+}
+
+// WireFailoverLog 接入点切换事件的日志回调（链式 provider 才生效）。
+func (c *Client) WireFailoverLog(fn func(msg string)) {
+	if f, ok := c.provider.(*failoverProvider); ok {
+		f.onFailover = fn
+	}
+}
+
+// failoverProvider 接入点链：冷却跳过 + Advance 轮换。状态存活于本 Client
+//（即本段任务运行）；server 重启即重置，够用。
+type failoverProvider struct {
+	mu      sync.Mutex
+	entries []Config
+	cur     int
+	// cooldown 各接入点的冷却到期时刻（429/5xx/额度耗尽后 2 分钟不再首选）
+	cooldown map[int]time.Time
+	// onFailover 切换事件回调（任务日志用；可为 nil）
+	onFailover func(msg string)
+}
+
+func newFailoverProvider(chain []Config, onFailover func(string)) *failoverProvider {
+	return &failoverProvider{
+		entries: chain, cooldown: map[int]time.Time{}, onFailover: onFailover,
+	}
+}
+
+// pick 当前应使用的接入点下标：跳过冷却中的；全冷却时取剩余冷却最短的
+//（都刚失败过，总得有人接）。
+func (f *failoverProvider) pick() int {
+	now := time.Now()
+	best, bestLeft := -1, time.Duration(0)
+	for i := range f.entries {
+		left := time.Duration(0)
+		if until, hot := f.cooldown[i]; hot && until.After(now) {
+			left = until.Sub(now)
+		}
+		if best < 0 || left < bestLeft {
+			best, bestLeft = i, left
+		}
+	}
+	return best
+}
+
+func (f *failoverProvider) LLMConfig() Config {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.entries[f.pick()]
+}
+
+// Advance 当前接入点冷却 2 分钟，切到下一个非冷却接入点（跳过当前）。
+func (f *failoverProvider) Advance() (string, string, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	from := f.entries[f.cur]
+	f.cooldown[f.cur] = time.Now().Add(2 * time.Minute)
+	now := time.Now()
+	for step := 1; step <= len(f.entries); step++ {
+		i := (f.cur + step) % len(f.entries)
+		if until, hot := f.cooldown[i]; hot && until.After(now) {
+			continue
+		}
+		f.cur = i
+		if f.onFailover != nil {
+			f.onFailover(fmt.Sprintf("🔄 LLM 故障转移：%s → %s（%s 冷却 2 分钟）",
+				from.modelTag(), f.entries[i].modelTag(), from.modelTag()))
+		}
+		return from.modelTag(), f.entries[i].modelTag(), true
+	}
+	return from.modelTag(), "", false
+}
+
+// modelTag 接入点短标识（日志用）：model@host。
+func (c Config) modelTag() string {
+	host := c.BaseURL
+	if u, err := url.Parse(c.BaseURL); err == nil && u.Host != "" {
+		host = u.Host
+	}
+	if c.Model == "" {
+		return host
+	}
+	return c.Model + "@" + host
+}
 
 // Client OpenAI 兼容 chat/completions 客户端。
 type Client struct {
@@ -242,10 +343,39 @@ func (c *Client) Chat(ctx context.Context, messages []Message, tools []ToolSpec,
 	if err != nil {
 		return nil, &Error{Msg: err.Error(), Kind: ErrBadRequest}
 	}
-	endpoint := strings.TrimRight(cfg.BaseURL, "/") + "/chat/completions"
 
 	policy := c.policy()
 	start := time.Now()
+	// 外层：故障转移链（freellmapi 语义）——重试穷尽且是瞬时/额度类错误时，
+	// 切链内下一个接入点再来一轮；参数错误（ErrBadRequest）不切，原地返回
+	for {
+		cfg := c.provider.LLMConfig()
+		out, err := c.chatOnce(ctx, cfg, payload, policy, &start)
+		if err == nil {
+			return out, nil
+		}
+		var le *Error
+		if errors.As(err, &le) {
+			err = le
+		}
+		adv, ok := c.provider.(advancer)
+		if !ok || (le != nil && le.Kind != ErrTransient && le.Kind != ErrAuth) {
+			return nil, err
+		}
+		from, to, switched := adv.Advance()
+		if !switched {
+			return nil, err // 链上没有其它可用接入点
+		}
+		_ = from
+		_ = to
+	}
+}
+
+// chatOnce 单接入点的完整重试循环（原 Chat 主体；params 已序列化）。
+func (c *Client) chatOnce(ctx context.Context, cfg Config, payload []byte, policy RetryPolicy, start0 *time.Time) (*ChatResp, error) {
+	start := *start0
+	endpoint := strings.TrimRight(cfg.BaseURL, "/") + "/chat/completions"
+
 	var last *Error
 	for attempt := 1; ; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
@@ -309,13 +439,16 @@ var quotaRe = regexp.MustCompile(
 
 // classify 非 200 响应的失败类别。
 func classify(status int, body string) ErrorKind {
+	// 额度/余额耗尽不看状态码：免费供应商可能回 400/403/429 任何一种
+	//（"quota exceeded for this key" 之类），这类错误在链式 provider 下
+	// 应当切换接入点而不是原地失败
+	if status != http.StatusOK && quotaRe.MatchString(strings.ToLower(body)) {
+		return ErrAuth
+	}
 	switch status {
 	case http.StatusRequestTimeout:
 		return ErrTransient
 	case http.StatusTooManyRequests:
-		if quotaRe.MatchString(strings.ToLower(body)) {
-			return ErrAuth
-		}
 		return ErrTransient
 	case http.StatusBadRequest, http.StatusNotFound, http.StatusRequestEntityTooLarge,
 		http.StatusUnprocessableEntity:

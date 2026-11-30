@@ -103,24 +103,58 @@ func modelUsable(e ModelEntry) bool {
 
 // ResolveModel 某类工作实际使用的模型配置；没分工、或所指的行未启用 / 不完整
 // 时返回 nil，调用方回落主配置。
+// ResolveModel 角色绑定的模型配置；同模型 ID 的其它启用行自动成为故障转移
+// 链（freellmapi「同模型多接入点组内 failover」语义）——免费接入点限流/
+// 抖动时自动切备用，UI 零改动：模型池里给同一个模型配几行不同接入点即可。
 func ResolveModel(db *sql.DB, role string) *llm.Config {
 	id := loadRoles(db)[role]
 	if id == "" {
 		return nil
 	}
+	var chosen *ModelEntry
+	var cfg llm.Config
 	for _, e := range loadModels(db) {
 		if e.ID != id || !modelUsable(e) {
 			continue
 		}
 		main := llmConfigFrom(db)
-		return &llm.Config{
+		cfg = llm.Config{
 			BaseURL: strings.TrimSuffix(strings.TrimSpace(e.BaseURL), "/"),
 			APIKey:  modelKey(db, e),
 			Model:   strings.TrimSpace(e.Model),
 			Proxy:   main.Proxy, // 出站代理与主配置一致
 		}
+		chosen = &e
+		break
 	}
-	return nil
+	if chosen == nil {
+		return nil
+	}
+	// 同模型故障转移链：其余启用行里挑「同模型 ID 且接入点不同」的，池序，
+	// 至多 3 个备选
+	seen := map[string]bool{cfg.BaseURL + "|" + cfg.Model: true}
+	for _, e := range loadModels(db) {
+		if len(cfg.Fallbacks) >= 3 {
+			break
+		}
+		if e.ID == chosen.ID || !modelUsable(e) {
+			continue
+		}
+		m := strings.TrimSpace(e.Model)
+		if m != cfg.Model {
+			continue
+		}
+		base := strings.TrimSuffix(strings.TrimSpace(e.BaseURL), "/")
+		key := base + "|" + m
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		cfg.Fallbacks = append(cfg.Fallbacks, llm.Config{
+			BaseURL: base, APIKey: modelKey(db, e), Model: m, Proxy: cfg.Proxy,
+		})
+	}
+	return &cfg
 }
 
 // llmConfigForRole server 自己调模型时用：分工了用分工的，否则主配置。

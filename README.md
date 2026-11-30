@@ -65,6 +65,11 @@ server 在内网 / NAT 后时勾选「SSH 隧道回连」：server 经部署用�
 
 设置页配置 OpenAI 兼容端点（智谱 Coding Plan / 内网 DeepSeek / Ollama / LM Studio 均可）。内网地址自动绕过系统代理。
 
+**免费 API 两种用法**：
+
+1. **自建聚合网关**：部署 [freellmapi](https://github.com/tashfeenahmed/freellmapi)（87 个免费供应商 / 1313 个免费端点聚合为一个 OpenAI 兼容 /v1，自带路由与故障转移），argus 设置页把它当普通 OpenAI 兼容端点填即可
+2. **模型池同模型多接入点**（argus 内置故障转移）：模型池里给**同一个模型 ID** 配几行不同接入点（如 OpenRouter 免费行 → Groq 免费行 → 本地 Ollama 兜底），任务运行中某接入点 429/5xx/额度耗尽时自动冷却 2 分钟并切换下一个，切换事件写入任务日志；审查/报告角色同理
+
 ### FOFA 空间测绘（可选，强烈推荐）
 
 ```bash

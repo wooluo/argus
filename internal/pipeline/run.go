@@ -95,13 +95,23 @@ func Run(ctx context.Context, b Brief, onFlush func(Result) error) *Result {
 
 	// 分层用脑：主循环 / 审查核验 / 报告复盘各用各的模型；没分工的角色与主循环
 	// 共用同一个客户端
-	rc := roleClients{hunt: llm.NewClient(llm.DefaultProvider(b.LLM))}
-	rc.review, rc.aux = rc.hunt, rc.hunt
-	if b.LLMReview != b.LLM && b.LLMReview.BaseURL != "" {
-		rc.review = llm.NewClient(llm.DefaultProvider(b.LLMReview))
+	failoverLog := func(msg string) {
+		rep.Log(context.Background(), "llm", "", msg) // 切换事件进任务日志（看板可见）
 	}
-	if b.LLMAux != b.LLM && b.LLMAux.BaseURL != "" {
+	rc := roleClients{hunt: llm.NewClient(llm.DefaultProvider(b.LLM))}
+	rc.hunt.WireFailoverLog(failoverLog)
+	rc.review, rc.aux = rc.hunt, rc.hunt
+	// Config 含切片后不可比较：分工判定回到「接入点或模型不同」这一原始语义
+	roleSeperate := func(a, b llm.Config) bool {
+		return a.BaseURL != b.BaseURL || a.Model != b.Model
+	}
+	if roleSeperate(b.LLMReview, b.LLM) && b.LLMReview.BaseURL != "" {
+		rc.review = llm.NewClient(llm.DefaultProvider(b.LLMReview))
+		rc.review.WireFailoverLog(failoverLog)
+	}
+	if roleSeperate(b.LLMAux, b.LLM) && b.LLMAux.BaseURL != "" {
 		rc.aux = llm.NewClient(llm.DefaultProvider(b.LLMAux))
+		rc.aux.WireFailoverLog(failoverLog)
 	}
 
 	rep.Log(ctx, "system", "", fmt.Sprintf(
