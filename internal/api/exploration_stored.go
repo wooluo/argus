@@ -50,13 +50,31 @@ func storedNodePriority(kind, severity string) *string {
 // renderStoredGraph 把落库的探索图渲染成与推导版相同的 JSON 形状。
 // 发现节点回读 findings 表补全详情（名称/严重度/证据/利用链），其余节点用
 // payload.text；锚点暂不渲染（资产覆盖图是后续锚点化的事）。
+//
+// 两段式查询：先收完 graph_nodes 的行（关闭 rows），再对发现节点查
+// findings 补详情——曾直接在 open rows 循环里发 QueryRow，配合单连接池
+// 自死锁（rows 占住连接，新查询永远等不到），探索图页面整页挂起。
 func (a *API) renderStoredGraph(w http.ResponseWriter, taskID int64, status string) {
+	type nodeRow struct {
+		id            int64
+		kind, payload string
+		state         string
+		findingID     int64
+	}
 	rows, err := a.DB.Query(`SELECT id, kind, payload, state FROM graph_nodes WHERE task_id=? ORDER BY seq, id`, taskID)
 	if err != nil {
 		respondErr(w, 500, err.Error())
 		return
 	}
-	defer rows.Close()
+	var nodeRows []nodeRow
+	for rows.Next() {
+		var nr nodeRow
+		if err := rows.Scan(&nr.id, &nr.kind, &nr.payload, &nr.state); err != nil {
+			continue
+		}
+		nodeRows = append(nodeRows, nr)
+	}
+	rows.Close()
 
 	b := &expBuilder{}
 	idMap := map[int64]string{} // server 节点 id → 渲染 id
@@ -67,28 +85,24 @@ func (a *API) renderStoredGraph(w http.ResponseWriter, taskID int64, status stri
 	}
 	var edges []rawEdge
 
-	for rows.Next() {
-		var id int64
-		var kind, payload, state string
-		if err := rows.Scan(&id, &kind, &payload, &state); err != nil {
-			continue
-		}
+	for _, nr := range nodeRows {
 		var p struct {
 			Text      string `json:"text"`
 			FindingID int64  `json:"finding_id"`
 		}
-		_ = json.Unmarshal([]byte(payload), &p)
+		_ = json.Unmarshal([]byte(nr.payload), &p)
+		nr.findingID = p.FindingID
 
 		title, detail := p.Text, p.Text
 		var ref *int
-		prio := storedNodePriority(kind, "")
-		if kind == "finding" && p.FindingID > 0 {
+		prio := storedNodePriority(nr.kind, "")
+		if nr.kind == "finding" && p.FindingID > 0 {
 			name, sev, target, fstatus, fdetail, evidence, poc := "", "", "", "", "", "", ""
 			if qerr := a.DB.QueryRow(`SELECT name,severity,target,status,COALESCE(detail,''),COALESCE(evidence,''),COALESCE(poc,'')
 				FROM findings WHERE id=?`, p.FindingID).
 				Scan(&name, &sev, &target, &fstatus, &fdetail, &evidence, &poc); qerr == nil {
 				title = name
-				prio = storedNodePriority(kind, sev)
+				prio = storedNodePriority(nr.kind, sev)
 				var parts []string
 				parts = append(parts, "名称: "+name, "严重度: "+sev, "目标: "+target, "状态: "+fstatus)
 				if fdetail != "" {
@@ -111,12 +125,12 @@ func (a *API) renderStoredGraph(w http.ResponseWriter, taskID int64, status stri
 			}
 			ref = intPtr(int(p.FindingID))
 		}
+		state := nr.state
 		if state == "" {
 			state = "done"
 		}
-		idMap[id] = b.add(kind, firstLine(title, 60), state, detail, prio, ref, 2000)
+		idMap[nr.id] = b.add(nr.kind, firstLine(title, 60), state, detail, prio, ref, 2000)
 	}
-	rows.Close()
 
 	erows, err := a.DB.Query(`SELECT from_id, rel, to_id FROM graph_edges WHERE task_id=? ORDER BY id`, taskID)
 	if err == nil {

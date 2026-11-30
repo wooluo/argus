@@ -110,6 +110,9 @@ func simChat(messages []Message, specs []ToolSpec) *ChatResp {
 	if len(specs) == 0 {
 		return simResp(3, simReport)
 	}
+	// 轮次推进按「工具结果总数」计（一轮可能发多个调用，不能按 1 次/轮假设）：
+	// 起手（意图+知识检索）→ 发现入库 → 事实写回 → 闭合意图 → 交报告。
+	// 每一步的工具调用都要在 specs 里真实存在（受限工具集自动降级）。
 	switch {
 	case toolResults == 0:
 		var calls []ToolCall
@@ -125,16 +128,21 @@ func simChat(messages []Message, specs []ToolSpec) *ChatResp {
 			return simResp(1, "演练模式推进中（sim round "+strconv.Itoa(1)+"，本轮无可调工具）。")
 		}
 		return simResp(1, "演练模式起手：登记意图并检索知识库（sim）。", calls...)
-	case toolResults == 1 && hasSpec(specs, "report_finding"):
+	case toolResults <= 2 && hasSpec(specs, "report_finding"):
 		return simResp(2, "演练模式：构造演示发现入库（sim，非真实漏洞）。",
 			simToolCall("sim-3", "report_finding",
 				`{"name":"演练：演示发现（sim）","severity":"low","target":"http://simulated.local/",`+
 					`"detail":"演练模式构造的演示条目：验证发现入库、去重指纹与 proof 标注链路。非真实漏洞。",`+
 					`"evidence":"simulated-evidence-marker","poc":"GET http://simulated.local/ （sim 演示数据）","status":"confirmed"}`))
-	case toolResults == 2 && hasSpec(specs, "record_fact"):
+	case toolResults == 3 && hasSpec(specs, "record_fact"):
 		return simResp(3, "演练模式：写回事实节点（sim）。",
 			simToolCall("sim-4", "record_fact",
 				`{"text":"[sim] 演示发现已入库，链路验证完成","state":"done"}`))
+	case toolResults == 4 && hasSpec(specs, "submit_intent"):
+		// 闭合起手登记的意图（0-open-intent 收工闸要求图上无 open 方向才能收工）
+		return simResp(4, "演练模式：闭合探索意图（sim）。",
+			simToolCall("sim-5", "submit_intent",
+				`{"node_id":1,"status":"done","text":"[sim] 演练链路全部验证完成"}`))
 	default:
 		return simResp(toolResults+1, simReport)
 	}

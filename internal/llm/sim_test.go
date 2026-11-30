@@ -13,6 +13,15 @@ func testSpecs(names ...string) []ToolSpec {
 	return out
 }
 
+// toolMsgs n 条工具结果消息（轮次推进测试用）。
+func toolMsgs(n int) []Message {
+	out := make([]Message, n)
+	for i := range out {
+		out[i] = Message{Role: "tool"}
+	}
+	return out
+}
+
 // TestSimChat 轮次推进与工具白名单：罐头只调本轮下发的工具；收尾交付报告。
 func TestSimChat(t *testing.T) {
 	specs := testSpecs("submit_intent", "knowledge_search", "report_finding", "record_fact")
@@ -26,28 +35,43 @@ func TestSimChat(t *testing.T) {
 		t.Fatalf("第一个调用应为 submit_intent")
 	}
 
-	// 第 2 轮：report_finding
-	r2 := simChat([]Message{{Role: "tool"}, {Role: "user"}}, specs)
-	if len(r2.Choices[0].Message.ToolCalls) != 1 ||
-		r2.Choices[0].Message.ToolCalls[0].Function.Name != "report_finding" {
-		t.Fatalf("第 2 轮应为 report_finding")
+	// 轮次按「工具结果总数」推进：起手 2 调用 → 结果数 2 时 report_finding
+	// → 3 时 record_fact → 4 时闭合意图 → 5 时报告。
+	reportFinding := func(n int) {
+		t.Helper()
+		r := simChat(toolMsgs(n), specs)
+		if len(r.Choices[0].Message.ToolCalls) != 1 ||
+			r.Choices[0].Message.ToolCalls[0].Function.Name != "report_finding" {
+			t.Fatalf("%d 个结果后应为 report_finding", n)
+		}
+	}
+	_ = reportFinding
+	// 1 个结果（受限起手只发了 1 个调用）或 2 个（起手 2 调用）都进发现轮
+	for _, n := range []int{1, 2} {
+		reportFinding(n)
 	}
 
-	// 第 3 轮：record_fact
-	r3 := simChat([]Message{{Role: "tool"}, {Role: "tool"}}, specs)
+	r3 := simChat(toolMsgs(3), specs)
 	if r3.Choices[0].Message.ToolCalls[0].Function.Name != "record_fact" {
-		t.Fatalf("第 3 轮应为 record_fact")
+		t.Fatalf("3 个结果后应为 record_fact")
+	}
+
+	// 4 个结果：submit_intent 闭合起手意图（收工闸要求图上无 open 方向）
+	r4 := simChat(toolMsgs(4), specs)
+	if r4.Choices[0].Message.ToolCalls[0].Function.Name != "submit_intent" ||
+		!strings.Contains(r4.Choices[0].Message.ToolCalls[0].Function.Arguments, `"status":"done"`) {
+		t.Fatalf("4 个结果后应为闭合意图: %v", r4.Choices[0].Message.ToolCalls)
 	}
 
 	// 收尾：无工具调用，输出以 # 开头的完整报告
-	r4 := simChat([]Message{{Role: "tool"}, {Role: "tool"}, {Role: "tool"}}, specs)
-	if len(r4.Choices[0].Message.ToolCalls) != 0 {
+	r5 := simChat(toolMsgs(5), specs)
+	if len(r5.Choices[0].Message.ToolCalls) != 0 {
 		t.Fatalf("收尾不应有工具调用")
 	}
-	if !strings.HasPrefix(strings.TrimSpace(r4.Choices[0].Message.Content), "#") {
+	if !strings.HasPrefix(strings.TrimSpace(r5.Choices[0].Message.Content), "#") {
 		t.Fatalf("收尾应输出 Markdown 报告")
 	}
-	if r4.Usage == nil || r4.Usage.TotalTokens == 0 {
+	if r5.Usage == nil || r5.Usage.TotalTokens == 0 {
 		t.Fatalf("sim 应带 usage（token 记账口径不断）")
 	}
 

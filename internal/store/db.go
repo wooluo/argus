@@ -22,8 +22,12 @@ func Open(path string) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	// modernc sqlite 安全并发写：单写连接
-	db.SetMaxOpenConns(1)
+	// 并发策略（曾为 1，单连接池）：1 会让「遍历 open rows 时再发查询」的
+	// 代码自死锁——rows 占住唯一连接，新查询永远等不到（exploration 页面
+	// 整页挂起的事故根源）。WAL 支持多读 + 单写；4 个连接让读写并行，
+	// 写竞争由 busy_timeout(5000) 重试消化。
+	db.SetMaxOpenConns(4)
+	db.SetMaxIdleConns(4)
 	if err := migrate(db); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)

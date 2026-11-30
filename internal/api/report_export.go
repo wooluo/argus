@@ -74,8 +74,8 @@ func (a *API) buildSARIF(projectID int64) (map[string]any, error) {
 	}
 
 	ruleIndex := map[string]int{} // ruleID → rules 序号
-	var rules []map[string]any
-	var results []map[string]any
+	rules := []map[string]any{}
+	results := []map[string]any{} // 空结果也要序列化为 [] 而非 null（SARIF 规范）
 	for _, f := range rows {
 		if f.Status == "false_positive" {
 			continue // 误报不进 SARIF（GitHub 会当成需要修的问题）
