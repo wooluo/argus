@@ -4,9 +4,12 @@ import (
 	"encoding/json"
 	"math"
 	"net/http"
+	"os"
+	"path/filepath"
 
 	"database/sql"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -268,50 +271,62 @@ func (a *API) GetDashboard(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// SystemLogs GET /api/system/logs?limit=200 — 跨项目审计日志（蓝本 system_logs 路由）。
+// SystemLogs GET /api/system/logs?tail=300 — server 运行日志的 tail 视图。
+// 前端「系统-日志」页每 3s 轮询并滚动到底部，读的是响应里的 lines 字段
+// （跨项目的 Agent 审计日志在 /api/agent-logs，另有任务看板/发现页入口）。
+// 此前该接口错位地返回了审计日志数组（无 lines 字段），页面一直空白。
 func (a *API) SystemLogs(w http.ResponseWriter, r *http.Request) {
-	limit := 200
-	if v := r.URL.Query().Get("limit"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 1000 {
-			limit = n
+	tail := 300
+	if v := r.URL.Query().Get("tail"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 2000 {
+			tail = n
 		}
 	}
-	rows, err := a.DB.Query(`
-		SELECT l.id, l.task_id, l.stage, l.tool, l.content, l.created_at,
-		       t.project_id, p.name
-		FROM agent_logs l
-		LEFT JOIN tasks t ON t.id = l.task_id
-		LEFT JOIN projects p ON p.id = t.project_id
-		ORDER BY l.id DESC LIMIT ?`, limit)
-	if err != nil {
-		respondErr(w, 500, err.Error())
-		return
-	}
-	defer rows.Close()
-	type logItem struct {
-		ID        int64  `json:"id"`
-		TaskID    int64  `json:"task_id"`
-		Stage     string `json:"stage"`
-		Tool      string `json:"tool"`
-		Content   string `json:"content"`
-		CreatedAt string `json:"created_at"`
-		ProjectID int64  `json:"project_id"`
-		Project   string `json:"project"`
-	}
-	out := []logItem{}
-	for rows.Next() {
-		var it logItem
-		var stage, tool, content sql.NullString
-		var projID sql.NullInt64
-		var proj sql.NullString
-		if err := rows.Scan(&it.ID, &it.TaskID, &stage, &tool, &content, &it.CreatedAt, &projID, &proj); err != nil {
-			continue
+
+	path := a.logFilePath()
+	lines := []string{}
+	truncated := false
+	if path == "" {
+		lines = append(lines, "(server 日志已关闭：ARGUS_LOG=off)")
+	} else if data, err := os.ReadFile(path); err != nil {
+		if os.IsNotExist(err) {
+			lines = append(lines, "(还没有日志文件 "+path+"——server 刚启动或尚未产生日志)")
+		} else {
+			lines = append(lines, "(日志文件不可读 "+path+": "+err.Error()+")")
 		}
-		it.Stage, it.Tool, it.Content = stage.String, tool.String, content.String
-		it.ProjectID, it.Project = projID.Int64, proj.String
-		out = append(out, it)
+	} else {
+		// 大文件只读尾部 256KB——日志页是 tail 视图，头部历史没有查看价值
+		const maxTail = 256 << 10
+		if len(data) > maxTail {
+			data = data[len(data)-maxTail:]
+			// 掐头到行边界（首行可能是半行）
+			if i := strings.IndexByte(string(data), '\n'); i >= 0 {
+				data = data[i+1:]
+			}
+			truncated = true
+		}
+		all := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+		if len(all) > tail {
+			all = all[len(all)-tail:]
+			truncated = true
+		}
+		lines = all
 	}
-	respondJSON(w, 200, out)
+	respondJSON(w, 200, map[string]any{
+		"lines": lines, "path": path, "truncated": truncated,
+	})
+}
+
+// logFilePath server 运行日志路径：ARGUS_LOG 覆盖（off=已关闭），缺省
+// <data>/argus-server.log——与 cmd/argus-server openLogFile 的解析保持一致。
+func (a *API) logFilePath() string {
+	if p := os.Getenv("ARGUS_LOG"); p != "" {
+		if p == "off" {
+			return ""
+		}
+		return p
+	}
+	return filepath.Join(a.DataDir, "argus-server.log")
 }
 
 // ============ Approvals 域（蓝本 api/approvals.py：待审批列表 + 批准/拒绝 + 规则配置） ============

@@ -18,6 +18,8 @@ type API struct {
 	Bus    EventBus
 	Runner Runner
 	Auth   *auth.Middleware // 设置页 token 热更新（可空）
+	// DataDir 数据目录：SystemLogs 读 server 运行日志（<data>/argus-server.log）
+	DataDir string
 }
 
 // EventBus 由 events 包注入。
