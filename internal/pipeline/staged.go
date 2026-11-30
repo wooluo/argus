@@ -13,9 +13,20 @@ import (
 // runStaged 五阶段：recon → mapping → vulnscan → verify → report。
 func runStaged(ctx context.Context, b Brief, tc *tools.Context, rep *memReporter,
 	res *Result, rc roleClients, tb timeBudget) {
+	stagesDone := 0 // 本段已完成的非报告阶段数（token 预算的阶段消耗估算用）
 	for _, stage := range STAGES {
 		if ctx.Err() != nil {
 			res.Status, res.Message = "stopped", "任务被取消"
+			return
+		}
+		// Token 预算：剩余不够再跑一个阶段 → 跳过剩余阶段直达报告（收尾储备）
+		if stage != "report" && stageBudgetShort(b, rc, stagesDone) {
+			rep.Log(ctx, "system", stage, fmt.Sprintf(
+				"💰 Token 预算剩余不足一个阶段（消耗 %d/%d），跳过剩余阶段直达报告",
+				b.TokensSpentPrior+rc.spentTotal(), b.TokenBudget))
+			res.Report = genReport(ctx, b, rep, rc.aux)
+			res.Status = "done"
+			res.Message = "Token 预算临近耗尽，跳过剩余阶段，按已得数据生成报告"
 			return
 		}
 		rep.Log(ctx, "system", stage, fmt.Sprintf("—— 进入阶段【%s】——", STAGE_NAMES[stage]))
@@ -39,6 +50,8 @@ func runStaged(ctx context.Context, b Brief, tc *tools.Context, rep *memReporter
 			a := agent.New(rc.hunt, agent.Options{ // 各阶段：用「主循环」的模型
 				TaskID: b.TaskID, Stage: stage, ContextLimit: 40, MaxSteps: stageSteps,
 				Deadline: tb.Deadline, WrapUpLead: tb.lead(), // 临近强制结束前提醒收敛
+				TokenBudget: b.TokenBudget, // Token 预算：累计口径，阶段内同样 90%/100% 双闸
+				Spent:       spent(b, rc),
 			}, toolSet, tc)
 			out, err := a.Run(ctx, system, brief)
 			if err != nil {
@@ -49,6 +62,9 @@ func runStaged(ctx context.Context, b Brief, tc *tools.Context, rep *memReporter
 		}
 		rep.Log(ctx, "system", stage, "✓ 阶段完成（总结见上方思考记录）")
 		_ = summary
+		if stage != "report" {
+			stagesDone++
+		}
 	}
 	res.Status, res.Message = "done", "全部阶段完成"
 }

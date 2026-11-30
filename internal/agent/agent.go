@@ -34,6 +34,12 @@ type Options struct {
 	Deadline time.Time
 	// WrapUpLead 距 Deadline 多久提醒收敛（只提醒一次；0=不提醒）。
 	WrapUpLead time.Duration
+	// TokenBudget 任务级 token 上限（prompt+completion 累计口径，0=不限）。
+	// Spent 返回累计消耗（含重排前几段，见 Brief.TokensSpentPrior）；两者配套，
+	// 单独配置无效。≥90% 注入收敛提醒（一次），≥100% 循环直接终止——报告
+	// 生成在循环之外，天然是收尾储备，不受硬停影响。
+	TokenBudget int64
+	Spent       func() int64
 }
 
 const (
@@ -70,6 +76,7 @@ type Agent struct {
 	nextBudgetCheck int      // 下一次重算步数预算的步数
 	lastReport      string   // 最近一份像报告的收工输出（预算耗尽时兜底返回）
 	warnedDeadline  bool     // 已发过收敛提醒
+	warnedTokens    bool     // 已发过 token 收敛提醒
 	pendingNudges   []string // 工具消息之后才注入的提醒（不打乱 tool 消息的次序）
 	lastYield       int      // 上一步时的「资产 + 发现」总数
 	yieldSeen       bool     // lastYield 是否已初始化
@@ -128,6 +135,16 @@ func (a *Agent) Run(ctx context.Context, system, brief string) (string, error) {
 	}
 
 	for a.step < a.opts.MaxSteps {
+		// Token 预算硬停（≥100%）：循环直接终止走兜底路径——报告生成在
+		// 循环外（genReport/收工输出），是收尾储备不受此限制
+		if a.tokenExhausted() {
+			if a.ctx != nil && a.ctx.Reporter != nil {
+				a.ctx.Reporter.Log(ctx, "agent", a.opts.Stage, fmt.Sprintf(
+					"💰 Token 预算耗尽（%d/%d），停止推理；报告将按已得数据生成",
+					a.opts.Spent(), a.opts.TokenBudget))
+			}
+			break
+		}
 		// 操作员运行中情报注入（高优先级，立即采纳）
 		if intelMsgs := drainIntel(a.ctx); len(intelMsgs) > 0 {
 			messages = append(messages, intelMsgs...)
@@ -135,6 +152,10 @@ func (a *Agent) Run(ctx context.Context, system, brief string) (string, error) {
 		// 时间预算：临近强制结束前提醒收敛（只提醒一次）——到点由 server 的
 		// 看门狗代停，不提醒的话长任务多半是被拦腰截断、连报告都没写
 		if nudge := a.deadlineNudge(ctx); nudge != "" {
+			messages = append(messages, llm.Message{Role: "user", Content: nudge})
+		}
+		// Token 预算：≥90% 提醒收敛（只提醒一次；≥100% 由上面的硬停接管）
+		if nudge := a.tokenNudge(ctx); nudge != "" {
 			messages = append(messages, llm.Message{Role: "user", Content: nudge})
 		}
 		// 上一轮工具调用触发的无进展提醒
@@ -225,8 +246,8 @@ func (a *Agent) Run(ctx context.Context, system, brief string) (string, error) {
 		// 上下文滚动压缩：system+任务书+工作纪要+近期对话（攻击链压缩后不丢）
 		messages = a.compactMessages(messages, a.opts.ContextLimit)
 	}
-	// 步数耗尽：有留底的报告就交付它，否则交 pipeline 用模板生成
-	if a.ctx != nil && a.ctx.Reporter != nil {
+	// 步数/token 耗尽：有留底的报告就交付它，否则交 pipeline 用模板生成
+	if a.ctx != nil && a.ctx.Reporter != nil && !a.tokenExhausted() {
 		a.ctx.Reporter.Log(ctx, "agent", a.opts.Stage,
 			fmt.Sprintf("步数预算耗尽（%d 步）", a.opts.MaxSteps))
 	}
@@ -239,6 +260,38 @@ func (a *Agent) Run(ctx context.Context, system, brief string) (string, error) {
 // looksReport 文本是否像一份报告（以 # 标题开头且有足够篇幅）。
 func looksReport(s string) bool {
 	return len(s) > 600 && strings.HasPrefix(strings.TrimSpace(s), "#")
+}
+
+// tokenExhausted token 预算已耗尽（≥100%）。未配置（预算 0 或无 Spent）恒否。
+func (a *Agent) tokenExhausted() bool {
+	return a.opts.TokenBudget > 0 && a.opts.Spent != nil && a.opts.Spent() >= a.opts.TokenBudget
+}
+
+// tokenNudge 进入 token 收敛期（≥90%）时返回一条提醒（每个会话至多一次）。
+// Spent 是累计口径（含重排前几段）——重排续跑不吃双重预算。
+func (a *Agent) tokenNudge(ctx context.Context) string {
+	if a.warnedTokens || !a.tokenExhaustedAt(0.9) {
+		return ""
+	}
+	a.warnedTokens = true
+	spent := a.opts.Spent()
+	pct := spent * 100 / a.opts.TokenBudget
+	if a.ctx != nil && a.ctx.Reporter != nil {
+		a.ctx.Reporter.Log(ctx, "agent", a.opts.Stage, fmt.Sprintf(
+			"💰 Token 预算：已消耗约 %d/%d（%d%%），已提醒收敛", spent, a.opts.TokenBudget, pct))
+	}
+	return fmt.Sprintf("💰 Token 预算：本任务已消耗约 %d/%d tokens（%d%%）。从现在起不要再开辟新的测试方向："+
+		"把手上的这一步验证收尾；给已验证的漏洞补齐利用链步骤（finding_step）与状态（update_finding）；"+
+		"然后输出完整的最终报告。预算到 100%% 后推理会直接终止，没写报告就来不及了。",
+		spent, a.opts.TokenBudget, pct)
+}
+
+// tokenExhaustedAt 消耗是否达到预算的 ratio（0.9 → 90%）。
+func (a *Agent) tokenExhaustedAt(ratio float64) bool {
+	if a.opts.TokenBudget <= 0 || a.opts.Spent == nil {
+		return false
+	}
+	return float64(a.opts.Spent()) >= float64(a.opts.TokenBudget)*ratio
 }
 
 // deadlineNudge 进入收敛期时返回一条提醒（每个会话至多一次）。

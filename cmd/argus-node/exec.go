@@ -57,6 +57,11 @@ type pollTask struct {
 		RemainingSeconds int `json:"remaining_seconds"` // 领取时刻的剩余秒数（0=不限时）
 		LimitSeconds     int `json:"limit_seconds"`     // 总时长上限
 	} `json:"time_budget"` // 时间预算：到点由 server 看门狗代停
+	// Token 预算：Max=上限（0=不限），Spent=本任务跨重排累计消耗（预算按累计口径）
+	TokenBudget struct {
+		Max   int64 `json:"max_tokens"`
+		Spent int64 `json:"spent"`
+	} `json:"token_budget"`
 	// 分层用脑：按角色的模型配置（设置页「模型分工」）；没分工的角色不出现
 	Models map[string]struct {
 		BaseURL string `json:"base_url"`
@@ -104,6 +109,8 @@ func (p *pollTask) buildBrief() pipeline.Brief {
 	b.Limits = p.Limits
 	b.TimeBudgetSeconds = p.TimeBudget.RemainingSeconds
 	b.TimeLimitSeconds = p.TimeBudget.LimitSeconds
+	b.TokenBudget = p.TokenBudget.Max
+	b.TokensSpentPrior = p.TokenBudget.Spent
 	// 分层用脑：分工给「主循环」的模型覆盖主配置，另两类各自下发
 	roleCfg := func(role string) llm.Config {
 		c, ok := p.Models[role]

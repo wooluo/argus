@@ -127,10 +127,13 @@ type roleClients struct {
 	hunt, review, aux *llm.Client
 }
 
-// unique 去重后的客户端（没分工时只有一个）。
+// unique 去重后的客户端（没分工时只有一个；跳过 nil——测试/降级路径可能只配主循环）。
 func (rc roleClients) unique() []*llm.Client {
 	var out []*llm.Client
 	for _, c := range []*llm.Client{rc.hunt, rc.review, rc.aux} {
+		if c == nil {
+			continue
+		}
 		dup := false
 		for _, u := range out {
 			if u == c {
@@ -152,6 +155,35 @@ func (rc roleClients) totalTokens() (prompt, completion, calls int64) {
 		prompt, completion, calls = prompt+p, completion+k, calls+n
 	}
 	return
+}
+
+// spentTotal 本段运行的 prompt+completion 合计（预算判定口径，同一客户端只算一次）。
+func (rc roleClients) spentTotal() int64 {
+	p, k, _ := rc.totalTokens()
+	return p + k
+}
+
+// spent 总消耗 = 跨重排累计 + 本段运行（预算按「本任务累计 vs 上限」判定，
+// 重排续跑不吃双重预算）。
+func spent(b Brief, rc roleClients) func() int64 {
+	return func() int64 { return b.TokensSpentPrior + rc.spentTotal() }
+}
+
+// stageBudgetShort 剩余 token 预算不足以再跑一个阶段：估算取 max(50k 默认,
+// 本段已完成阶段的平均消耗)——不足则直达收尾（ARTEX「预算不够不启动新
+// worker」语义的 staged 版）。报告生成是收尾储备，不受此判定限制。
+func stageBudgetShort(b Brief, rc roleClients, stagesDone int) bool {
+	if b.TokenBudget <= 0 {
+		return false
+	}
+	remaining := b.TokenBudget - b.TokensSpentPrior - rc.spentTotal()
+	estimate := int64(50_000)
+	if stagesDone > 0 {
+		if avg := rc.spentTotal() / int64(stagesDone); avg > estimate {
+			estimate = avg
+		}
+	}
+	return remaining < estimate
 }
 
 // tokensByModel 按模型 ID 拆开的用量；没分工时也照样给出（一个模型一项）。

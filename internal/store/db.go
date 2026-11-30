@@ -135,6 +135,9 @@ var alters = []string{
 	// 折算后的任务花费（美元；settings pricing 价格表 × tokens_by_model），
 	// NULL = 未配置价格表、未折算
 	`ALTER TABLE tasks ADD COLUMN cost REAL`,
+	// 跨重排累计的 token 消耗（prompt+completion）：tasks.tokens 只记最近一段
+	// 运行，看门狗重排后预算判定需要「本任务累计」口径
+	`ALTER TABLE tasks ADD COLUMN tokens_spent INTEGER NOT NULL DEFAULT 0`,
 	`ALTER TABLE nodes ADD COLUMN host TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE nodes ADD COLUMN last_deploy TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE nodes ADD COLUMN tunnel_ssh TEXT NOT NULL DEFAULT ''`,

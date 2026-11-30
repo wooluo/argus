@@ -63,6 +63,11 @@ type Brief struct {
 	// 时刻的剩余秒数，TimeLimitSeconds 是总时长上限；0=不限时。
 	TimeBudgetSeconds int `json:"time_budget_seconds"`
 	TimeLimitSeconds  int `json:"time_limit_seconds"`
+	// Token 预算（server 按 settings.limits.max_task_tokens 下发；0=不限）。
+	// TokensSpentPrior 是本任务跨重排的累计消耗（含中断前几段），预算判定按
+	// 「累计 vs 上限」——重排续跑不吃双重预算。
+	TokenBudget      int64 `json:"token_budget"`
+	TokensSpentPrior int64 `json:"tokens_spent_prior"`
 	// 限速参数（server 按设置页 limits.request_rate / max_concurrency 下发；
 	// nil=不限速）。
 	Limits *tools.Limits `json:"limits"`

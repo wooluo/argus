@@ -39,6 +39,8 @@ func runAutonomous(ctx context.Context, b Brief, tc *tools.Context, rep *memRepo
 		FinishReview: makeFinishReviewer(b, rep, rc.review), // 收工前独立审查盲区（「审查与核验」的模型）
 		Deadline:     tb.Deadline,                           // 临近强制结束前提醒收敛
 		WrapUpLead:   tb.lead(),
+		TokenBudget:  b.TokenBudget, // Token 预算：≥90% 提醒收敛、≥100% 硬停（累计口径）
+		Spent:        spent(b, rc),
 	}, toolsForKind(b.Kind), tc)
 
 	final, err := a.Run(ctx, system, brief)

@@ -368,6 +368,18 @@ func (n *NodeAPI) Poll(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Token 预算（settings.limits.max_task_tokens，0/缺省 = 不限）：连同跨重排
+	// 累计的已消耗一起下发——节点按「累计 vs 上限」判定收敛与硬停
+	var tokensSpent int64
+	_ = n.DB.QueryRow(`SELECT tokens_spent FROM tasks WHERE id=?`, taskID).Scan(&tokensSpent)
+	var maxTokens int64
+	var limitsCfg struct {
+		MaxTaskTokens float64 `json:"max_task_tokens"`
+	}
+	if json.Unmarshal([]byte(store.GetSetting(n.DB, "limits")), &limitsCfg) == nil && limitsCfg.MaxTaskTokens > 0 {
+		maxTokens = int64(limitsCfg.MaxTaskTokens)
+	}
+
 	jout(w, 200, map[string]any{"task": t, "project": p, "llm": json.RawMessage(llmCfg),
 		"knowledge": knowledgeBlock, "approvals_require": approvalsRequire,
 		"intel": intel, "skills": skillsBlock, "mcp": mcpServers,
@@ -379,6 +391,8 @@ func (n *NodeAPI) Poll(w http.ResponseWriter, r *http.Request) {
 		"limits":           pollLimits(n.DB),                           // 限速参数：request_rate / max_concurrency
 		"time_budget": map[string]any{
 			"remaining_seconds": remaining, "limit_seconds": limit},
+		"token_budget": map[string]any{
+			"max_tokens": int64(maxTokens), "spent": tokensSpent},
 		"models": models,
 	})
 }
@@ -538,10 +552,63 @@ func (n *NodeAPI) buildContinueSummary(taskID int64) string {
 		}
 	}
 	arows.Close()
-	if nf == 0 && na == 0 {
+	// 未闭合方向：探索图里 open 状态的意图——续跑的第一件事是接手这些方向，
+	// 而不是从头再来（ARTEX 引擎循环语义的checkpoint近似）
+	irows, _ := n.DB.Query(`SELECT kind, payload FROM graph_nodes WHERE task_id=? AND state='open' ORDER BY seq DESC LIMIT 8`, taskID)
+	ni := 0
+	for irows.Next() {
+		var kind, payload string
+		if irows.Scan(&kind, &payload) == nil && strings.Contains(payload, "text") {
+			// payload 是 JSON，截 text 字段粗略取值（解析失败保留原文）
+			if txt := jsonText(payload); txt != "" {
+				fmt.Fprintf(&sb, "- 未闭合方向（%s）: %s\n", kind, TruncateText(txt, 90))
+				ni++
+			}
+		}
+	}
+	irows.Close()
+	// 最近动作：中断时刻正在做什么——接手节点据此恢复上下文（日志新→旧）
+	lrows, _ := n.DB.Query(`SELECT tool, content FROM agent_logs WHERE task_id=? AND type='tool_call' ORDER BY id DESC LIMIT 12`, taskID)
+	nl := 0
+	for lrows.Next() {
+		var tool, content string
+		if lrows.Scan(&tool, &content) == nil {
+			fmt.Fprintf(&sb, "- 最近动作: %s %s\n", tool, TruncateText(firstLineStr(content), 80))
+			nl++
+		}
+	}
+	lrows.Close()
+	if nf == 0 && na == 0 && ni == 0 && nl == 0 {
 		return ""
 	}
 	return sb.String()
+}
+
+// jsonText 从 {"text":"..."} 形态的 payload 粗提取 text 字段。
+func jsonText(payload string) string {
+	var m struct {
+		Text string `json:"text"`
+	}
+	if json.Unmarshal([]byte(payload), &m) == nil {
+		return m.Text
+	}
+	return ""
+}
+
+// firstLineStr 首行（agent_logs 摘要用）。
+func firstLineStr(s string) string {
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		return s[:i]
+	}
+	return s
+}
+
+// TruncateText 按 rune 截断（server 侧展示用，中文安全）。
+func TruncateText(s string, n int) string {
+	if r := []rune(s); len(r) > n {
+		return string(r[:n]) + "…"
+	}
+	return s
 }
 
 // NodeIntel: GET /api/nodes/intel?task_id= — 节点拉取运行中情报（Drain 语义）。
@@ -718,6 +785,12 @@ func (n *NodeAPI) ReportResult(w http.ResponseWriter, r *http.Request) {
 		if b, err := json.Marshal(tokens); err == nil {
 			_, _ = n.DB.Exec(`UPDATE tasks SET tokens=? WHERE id=?`, string(b), req.TaskID)
 		}
+		// 跨重排累计：tokens_spent 累加本段运行的 prompt+completion——预算判定
+		// 用「本任务累计」口径（tasks.tokens 只记最近一段，重排会被覆盖）
+		var prevSpent int64
+		_ = n.DB.QueryRow(`SELECT tokens_spent FROM tasks WHERE id=?`, req.TaskID).Scan(&prevSpent)
+		_, _ = n.DB.Exec(`UPDATE tasks SET tokens_spent=? WHERE id=?`,
+			prevSpent+req.Tokens["prompt"]+req.Tokens["completion"], req.TaskID)
 		// 成本折算（settings pricing 价格表）：未配置价格表落 NULL
 		if cost := taskCost(loadPricing(n.DB), req.TokensByModel, req.Tokens); cost != nil {
 			_, _ = n.DB.Exec(`UPDATE tasks SET cost=? WHERE id=?`, cost, req.TaskID)
