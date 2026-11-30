@@ -8,6 +8,10 @@ import (
 	"fmt"
 	"log"
 	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
 
 	"github.com/wooluo/argus/internal/llm"
 	"github.com/wooluo/argus/internal/pipeline"
@@ -189,6 +193,9 @@ func execTask(p *pollTask) *pipeline.Result {
 // knowledgeFetch 按需拉取知识条目全文：回连 server 的节点面接口，由 server
 // 按 task_id 判定该条目对本项目是否可见（别的项目的专属条目拿不到）。
 // skillFetch 按需拉取技能全文：回连 server 节点面接口（任务书只带索引）。
+// 目录式技能（Anthropic Agent Skills 规范）附带资源文件（脚本/模板）——
+// 自动下载到 /tmp/argus/skills/<id>/，agent 的 run_script/kali_exec 直接
+// 可执行；落盘清单附在返回内容末尾。
 func skillFetch(taskID int64) func(string) (string, error) {
 	return func(name string) (string, error) {
 		code, body, err := call("GET", fmt.Sprintf("/api/nodes/skill?name=%s&task_id=%d",
@@ -200,12 +207,43 @@ func skillFetch(taskID int64) func(string) (string, error) {
 			return "", fmt.Errorf("code=%d", code)
 		}
 		var resp struct {
-			Content string `json:"content"`
+			Content   string   `json:"content"`
+			Resources []string `json:"resources"`
 		}
 		if json.Unmarshal(body, &resp) != nil || resp.Content == "" {
 			return "", fmt.Errorf("技能 %s 内容为空", name)
 		}
-		return resp.Content, nil
+		content := resp.Content
+		if len(resp.Resources) > 0 {
+			dir := filepath.Join("/tmp/argus/skills", regexp.MustCompile(`[^a-zA-Z0-9_\-]`).
+				ReplaceAllString(name, "_"))
+			var landed []string
+			for _, res := range resp.Resources {
+				rel := filepath.Clean("/" + res)
+				rel = strings.TrimPrefix(rel, "/")
+				if rel == "" || strings.HasPrefix(rel, "..") {
+					continue
+				}
+				rc, rbody, rerr := call("GET", fmt.Sprintf("/api/nodes/skill?name=%s&file=%s&task_id=%d",
+					url.QueryEscape(name), url.QueryEscape(rel), taskID), nil)
+				if rerr != nil || rc != 200 || len(rbody) == 0 {
+					continue
+				}
+				full := filepath.Join(dir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					continue
+				}
+				if err := os.WriteFile(full, rbody, 0o755); err == nil {
+					landed = append(landed, full)
+				}
+			}
+			if len(landed) > 0 {
+				content += "\n\n[资源已落盘] " + dir + "：\n" +
+					strings.Join(landed, "\n") +
+					"\n（脚本可直接 bash/python3 执行；模板按剧本引用方式使用）"
+			}
+		}
+		return content, nil
 	}
 }
 

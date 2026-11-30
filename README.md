@@ -172,6 +172,8 @@ Agent 侦察阶段自主检索目标公网暴露资产（被动测绘，零目�
 
 首次启动预置 22 篇渗透方法论剧本（来源 [yaklang/hack-skills](https://github.com/yaklang/hack-skills)，MIT）：SQLi/XSS/SSRF/SSTI/XXE/请求走私/文件上传/业务逻辑/反序列化/路径遍历/WAF 绕过/prompt 注入/攻击面测绘/未授权访问等。**渐进式披露**：任务书只带技能索引（name — 一句话描述，几十个随意启用），agent 命中场景时用 `skill_get(name)` 回连拉全文剧本（万数字节的检查清单与 payload 库不占任务书）。管理页可逐个禁用；`<data>/skills/*.md` 可自建技能。
 
+**兼容 [Anthropic Agent Skills 规范](https://agentskills.io/specification) 目录式布局**：`skills/<name>/SKILL.md` + 同目录资源（scripts/templates 等，如 anthropics/skills、社区技能库的格式）直接拷入即可用。agent 用 `skill_get` 拉剧本时，资源文件自动落盘节点 `/tmp/argus/skills/<name>/`，run_script/kali_exec 直接可执行（带路径逃逸防护）。
+
 ### 自我迭代闭环
 
 ```

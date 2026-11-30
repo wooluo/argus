@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -345,6 +346,81 @@ func extSkillMeta(db *sql.DB) []map[string]any {
 	return saved
 }
 
+// skillEntry 技能条目（兼容两种布局，Anthropic Agent Skills 规范 + 自建平铺）：
+//   - 平铺：skills/<id>.md（自建技能沿用旧约定）
+//   - 目录式：skills/<id>/SKILL.md + 同目录资源（scripts/templates 等，
+//     anthropics/skills 格式的技能库可直接拷入使用）
+type skillEntry struct {
+	ID        string
+	SKILLPath string   // SKILL.md（目录式）或平铺文件完整路径
+	Dir       string   // 目录式时为技能目录；平铺为空
+	Resources []string // 目录式时 SKILL.md 之外的文件相对路径
+}
+
+// scanSkillEntries 扫描技能库（两种布局并存；ATTRIBUTION.txt 等非技能文件排除）。
+func ScanSkillEntries(dataDir string) []skillEntry {
+	root := extSkillsDir()
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil
+	}
+	var out []skillEntry
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".md") && !e.IsDir() {
+			out = append(out, skillEntry{
+				ID:        strings.TrimSuffix(e.Name(), ".md"),
+				SKILLPath: filepath.Join(root, e.Name()),
+			})
+			continue
+		}
+		if !e.IsDir() {
+			continue
+		}
+		skillMd := filepath.Join(root, e.Name(), "SKILL.md")
+		if _, err := os.Stat(skillMd); err != nil {
+			continue
+		}
+		entry := skillEntry{ID: e.Name(), SKILLPath: skillMd, Dir: filepath.Join(root, e.Name())}
+		_ = filepath.WalkDir(entry.Dir, func(path string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() || path == entry.SKILLPath {
+				return nil
+			}
+			rel, rerr := filepath.Rel(entry.Dir, path)
+			if rerr == nil {
+				entry.Resources = append(entry.Resources, rel)
+			}
+			return nil
+		})
+		sort.Strings(entry.Resources)
+		out = append(out, entry)
+	}
+	return out
+}
+
+// resolveSkillEntry 按 id 取技能条目（先目录式，后平铺）。
+func ResolveSkillEntry(dataDir, id string) (skillEntry, bool) {
+	for _, e := range ScanSkillEntries(dataDir) {
+		if e.ID == id {
+			return e, true
+		}
+	}
+	return skillEntry{}, false
+}
+
+// skillResourcePath 资源文件的绝对路径（防路径逃逸：清洗后必须仍在技能目录内）。
+func SkillResourcePath(entry skillEntry, rel string) (string, error) {
+	clean := filepath.Clean("/" + rel) // 前导 / 让 Clean 吃掉 ..
+	rel = strings.TrimPrefix(clean, "/")
+	if rel == "" || strings.HasPrefix(rel, "..") {
+		return "", fmt.Errorf("非法资源路径: %s", rel)
+	}
+	full := filepath.Join(entry.Dir, rel)
+	if !strings.HasPrefix(full, entry.Dir) {
+		return "", fmt.Errorf("资源路径逃逸: %s", rel)
+	}
+	return full, nil
+}
+
 // ListSkills GET /api/skills
 func (a *API) ListSkills(w http.ResponseWriter, r *http.Request) {
 	saved := map[string]map[string]any{}
@@ -354,15 +430,10 @@ func (a *API) ListSkills(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	out := []map[string]any{}
-	entries, _ := os.ReadDir(extSkillsDir())
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
-			continue
-		}
-		stem := strings.TrimSuffix(e.Name(), ".md")
-		name := stem
+	for _, e := range ScanSkillEntries(config.Load().DataDir) {
+		name := e.ID
 		enabled := false
-		if m := saved[stem]; m != nil {
+		if m := saved[e.ID]; m != nil {
 			if v, ok := m["name"].(string); ok && v != "" {
 				name = v
 			}
@@ -370,13 +441,16 @@ func (a *API) ListSkills(w http.ResponseWriter, r *http.Request) {
 				enabled = v
 			}
 		}
-		info, err := e.Info()
+		info, err := os.Stat(e.SKILLPath)
 		if err != nil {
 			continue
 		}
 		out = append(out, map[string]any{
-			"id": stem, "name": name, "enabled": enabled,
-			"chars": info.Size(), "updated": info.ModTime().Format("2006-01-02 15:04"),
+			"id": e.ID, "name": name, "enabled": enabled,
+			"chars":     info.Size(),
+			"updated":   info.ModTime().Format("2006-01-02 15:04"),
+			"layout":    map[bool]string{true: "dir", false: "flat"}[e.Dir != ""],
+			"resources": len(e.Resources),
 		})
 	}
 	respondJSON(w, 200, out)
@@ -480,7 +554,13 @@ func (a *API) SkillContent(w http.ResponseWriter, r *http.Request) {
 // DeleteSkill DELETE /api/skills/{skill_id}
 func (a *API) DeleteSkill(w http.ResponseWriter, r *http.Request) {
 	sid := chi.URLParam(r, "skill_id")
-	_ = os.Remove(extSkillPath(sid))
+	if e, ok := ResolveSkillEntry(config.Load().DataDir, sid); ok {
+		if e.Dir != "" {
+			_ = os.RemoveAll(e.Dir) // 目录式：整目录移除（含资源）
+		} else {
+			_ = os.Remove(e.SKILLPath)
+		}
+	}
 	meta := extSkillMeta(a.DB)
 	out := []map[string]any{}
 	for _, s := range meta {

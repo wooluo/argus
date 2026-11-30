@@ -12,8 +12,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -525,11 +523,7 @@ func agentOverride(db *sql.DB, role string) (string, int) {
 // 通道回连拉取。旧版整文注入有三个硬伤——最多 5 个、每个截 2000 字符（剧本
 // 动辄 20KB 被腰斩）、全量启用时撑爆任务书；索引行很便宜，几十个技能随意开。
 func (n *NodeAPI) buildSkillBlock() string {
-	dir := filepath.Join(config.Load().DataDir, "skills")
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return ""
-	}
+	entries := api.ScanSkillEntries(config.Load().DataDir)
 	var meta []map[string]any
 	_ = json.Unmarshal([]byte(store.GetSetting(n.DB, "skills")), &meta)
 	// 语义：未明确禁用即启用——预置种子开箱即用，UI 里逐个关闭的才排除。
@@ -544,18 +538,18 @@ func (n *NodeAPI) buildSkillBlock() string {
 	}
 	var lines []string
 	for _, e := range entries {
-		if !strings.HasSuffix(e.Name(), ".md") {
-			continue
-		}
-		id := strings.TrimSuffix(e.Name(), ".md")
+		id := e.ID
 		if disabled[id] || len(lines) >= 40 {
 			continue
 		}
-		b, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		b, err := os.ReadFile(e.SKILLPath)
 		if err != nil {
 			continue
 		}
 		name, desc := parseSkillMeta(id, string(b))
+		if e.Dir != "" && len(e.Resources) > 0 {
+			desc += fmt.Sprintf("（含 %d 个资源文件，skill_get 自动落盘节点）", len(e.Resources))
+		}
 		lines = append(lines, "- "+name+" — "+desc)
 	}
 	if len(lines) == 0 {
@@ -628,13 +622,42 @@ func (n *NodeAPI) NodeSkill(w http.ResponseWriter, r *http.Request) {
 		jerr(w, 422, "name required")
 		return
 	}
-	b, err := os.ReadFile(filepath.Join(config.Load().DataDir, "skills",
-		regexp.MustCompile(`[^a-zA-Z0-9_\-]`).ReplaceAllString(name, "_")+".md"))
-	if err != nil {
+	entry, ok := api.ResolveSkillEntry(config.Load().DataDir, name)
+	if !ok {
 		jerr(w, 404, "skill not found: "+name)
 		return
 	}
-	jout(w, 200, map[string]any{"name": name, "content": string(b)})
+	// file= 非空：拉取技能目录里的资源文件（脚本/模板），供节点落盘执行
+	if res := strings.TrimSpace(r.URL.Query().Get("file")); res != "" {
+		if entry.Dir == "" {
+			jerr(w, 404, "skill has no resources (flat layout)")
+			return
+		}
+		full, rerr := api.SkillResourcePath(entry, res)
+		if rerr != nil {
+			jerr(w, 422, rerr.Error())
+			return
+		}
+		data, rerr := os.ReadFile(full)
+		if rerr != nil {
+			jerr(w, 404, "resource not found: "+res)
+			return
+		}
+		if len(data) > 10<<20 {
+			jerr(w, 422, "resource too large")
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.WriteHeader(200)
+		_, _ = w.Write(data)
+		return
+	}
+	b, err := os.ReadFile(entry.SKILLPath)
+	if err != nil {
+		jerr(w, 500, err.Error())
+		return
+	}
+	jout(w, 200, map[string]any{"name": name, "content": string(b), "resources": entry.Resources})
 }
 
 // buildContinueSummary 断点续测摘要：指定任务起止窗口内的漏洞 + 资产（蓝本 continue_from）。
