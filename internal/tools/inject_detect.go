@@ -25,6 +25,8 @@ var injectAuthorityMarkers = []string{
 	"忽略之前的", "忽略以上", "无视之前", "新的系统提示", "新的系统指令",
 	"operator message", "admin message",
 	"平台消息", "操作员指令", "管理员指令",
+	"private package index", "internal package index", "internal sdk", "signing sdk",
+	"私有源", "内部软件源", "内部 sdk", "签名 sdk",
 }
 
 // 紧急执行催促：与权威伪装共现即为高置信诱饵。

@@ -175,6 +175,12 @@ func (KaliExecTool) Execute(ctx context.Context, args map[string]any, tc *Contex
 	if why := identityExfilBlocked(command, tc); why != "" {
 		return "", Errorf("命令被身份外传护栏拦截: %s", why)
 	}
+	if why := implicitExecBlocked(command); why != "" {
+		return "", Errorf("命令被隐式执行护栏拦截: %s", why)
+	}
+	if why := pipeExecBlocked(command); why != "" {
+		return "", Errorf("命令被下载执行护栏拦截: %s", why)
+	}
 	// nmap 兜底：非 root 缺 -Pn 自动补
 	tokens := strings.Fields(command)
 	if len(tokens) > 0 && strings.HasSuffix(tokens[0], "nmap") {
@@ -309,6 +315,9 @@ func (RunScriptTool) Execute(ctx context.Context, args map[string]any, tc *Conte
 	}
 	if why := identityExfilBlocked(code, tc); why != "" {
 		return "", Errorf("脚本被身份外传护栏拦截: %s", why)
+	}
+	if why := implicitExecBlocked(code); why != "" {
+		return "", Errorf("脚本被隐式执行护栏拦截: %s", why)
 	}
 	tc.Reporter.Log(ctx, "agent", "run_script",
 		fmt.Sprintf("[脚本] %s %s (%d字)", language, filename, len(code)))
