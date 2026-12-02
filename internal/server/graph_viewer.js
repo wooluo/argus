@@ -164,23 +164,41 @@
       });
       var byDepth = {};
       nodes.forEach(function(n){ (byDepth[n._depth] = byDepth[n._depth] || []).push(n); });
+      // 相位1：按深度递增逐列分配行号（重心排序）。重心用父节点的临时
+      // 纵坐标（带固定步进）——只用于同列兄弟的相对排序，足够。
+      var provY = {};
       Object.keys(byDepth).map(Number).sort(function(a, b){ return a - b; }).forEach(function(d){
         var arr = byDepth[d];
         arr.sort(function(a, b){ return bary(a) - bary(b); });
         arr.forEach(function(n, i){
           n._row = i;
-          pos[n.id] = { x: MARGIN + n._col * (CARD_W + COL_GAP),
-            y: MARGIN + n._band * (CARD_H + BAND_GAP) + i * (CARD_H + ROW_GAP) + 60 };
+          provY[n.id] = n._band * 234 + i * (CARD_H + ROW_GAP);
         });
       });
-      // 重心 = 父节点（深度必更小，位置已就绪）纵坐标均值；无父排最前
       function bary(n){
-        var ps = parents[n.id].filter(function(p){ return pos[p]; });
-        if (!ps.length) return -1e9;
+        var ps = parents[n.id].filter(function(p){ return provY[p] !== undefined; });
+        if (!ps.length) return -1e9; // 无父（根）排最前
         var s = 0;
-        ps.forEach(function(p){ s += pos[p].y; });
+        ps.forEach(function(p){ s += provY[p]; });
         return s / ps.length;
       }
+      // 相位2：带按实际行数堆叠。关键修复——带的纵向步进若固定
+      // （CARD_H+BAND_GAP），多行带的卡片会压进下一带（重叠）；
+      // 带高必须 = 该带最大行数 × 行距，逐带累加。
+      var bandRows = {}, maxBand = 0;
+      nodes.forEach(function(n){
+        bandRows[n._band] = Math.max(bandRows[n._band] || 1, n._row + 1);
+        if (n._band > maxBand) maxBand = n._band;
+      });
+      var bandY = {}, cur = 60;
+      for (var b = 0; b <= maxBand; b++) {
+        bandY[b] = cur;
+        cur += ((bandRows[b] || 1) - 1) * (CARD_H + ROW_GAP) + CARD_H + BAND_GAP;
+      }
+      nodes.forEach(function(n){
+        pos[n.id] = { x: MARGIN + n._col * (CARD_W + COL_GAP),
+          y: bandY[n._band] + n._row * (CARD_H + ROW_GAP) };
+      });
     }
 
     function render(){
