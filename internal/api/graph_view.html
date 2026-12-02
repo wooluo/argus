@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>探索图谱 · Argus</title>
+<style>
+  :root{
+    --bg:#f6f7fb; --card:#ffffff; --line:#e2e8f0; --ink:#0f172a; --ink2:#64748b;
+    --c-start:#64748b; --c-goal:#f59e0b; --c-intent:#3b82f6; --c-fact:#10b981;
+    --c-finding:#ef4444; --c-hint:#8b5cf6; --c-digest:#14b8a6;
+    --e-spawn:#10b981; --e-chain:#6366f1; --e-yield:#f59e0b; --e-prove:#ef4444; --e-derive:#94a3b8;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:var(--bg);color:var(--ink);font:13px/1.5 -apple-system,"PingFang SC","Segoe UI",sans-serif;overflow:hidden;height:100vh}
+  header{display:flex;align-items:center;gap:10px;padding:10px 16px;background:#fff;border-bottom:1px solid var(--line)}
+  header .back{color:var(--ink2);text-decoration:none;font-size:16px}
+  header h1{font-size:15px;font-weight:600}
+  header .st{font-size:12px;padding:2px 10px;border-radius:999px;background:#eef2ff;color:#4f46e5}
+  header .src{font-size:11px;color:var(--ink2)}
+  #wrap{position:relative;width:100vw;height:calc(100vh - 49px);overflow:hidden;cursor:grab}
+  #wrap.drag{cursor:grabbing}
+  #canvas{position:absolute;left:0;top:0;transform-origin:0 0}
+  #edges{position:absolute;left:0;top:0;overflow:visible;pointer-events:none}
+  .card{position:absolute;width:230px;background:var(--card);border:1px solid var(--line);
+        border-left:4px solid var(--ink2);border-radius:8px;padding:7px 9px 6px;cursor:pointer;
+        box-shadow:0 1px 3px rgba(15,23,42,.08);transition:box-shadow .15s}
+  .card:hover{box-shadow:0 4px 12px rgba(15,23,42,.16)}
+  .card.sel{outline:2px solid #4f46e5}
+  .card.hidden{display:none}
+  .card .t{font-weight:600;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .card .d{font-size:11px;color:var(--ink2);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;margin-top:2px}
+  .card .m{display:flex;gap:6px;margin-top:4px;font-size:10px;color:var(--ink2);align-items:center}
+  .card .badge{padding:0 6px;border-radius:999px;background:#f1f5f9}
+  .card .badge.open{background:#fef3c7;color:#92400e}
+  .card .badge.blocked,.card .badge.stopped{background:#fee2e2;color:#991b1b}
+  .card .badge.err{background:#fee2e2;color:#991b1b}
+  .card .anchor{max-width:110px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  #legend{position:absolute;left:16px;top:14px;background:#fff;border:1px solid var(--line);border-radius:10px;
+          padding:9px 12px;display:flex;flex-direction:column;gap:6px;box-shadow:0 1px 4px rgba(15,23,42,.08);z-index:5;user-select:none}
+  #legend .row{display:flex;gap:12px;flex-wrap:wrap}
+  .chip{display:flex;align-items:center;gap:5px;font-size:11px;cursor:pointer;color:var(--ink2)}
+  .chip.off{opacity:.35}
+  .chip .ic{width:10px;height:10px;border-radius:3px}
+  #zoom{position:absolute;left:16px;bottom:16px;display:flex;flex-direction:column;gap:4px;z-index:5}
+  #zoom button{width:30px;height:30px;border:1px solid var(--line);background:#fff;border-radius:7px;font-size:15px;cursor:pointer;color:var(--ink2)}
+  #mini{position:absolute;right:16px;bottom:16px;width:200px;height:124px;background:#fff;border:1px solid var(--line);
+        border-radius:10px;box-shadow:0 1px 4px rgba(15,23,42,.08);z-index:5}
+  #panel{position:absolute;right:0;top:0;bottom:0;width:340px;background:#fff;border-left:1px solid var(--line);
+         padding:16px;overflow:auto;transform:translateX(100%);transition:transform .2s;z-index:8}
+  #panel.show{transform:none}
+  #panel h2{font-size:14px;margin-bottom:8px}
+  #panel .kv{font-size:12px;margin-bottom:6px}
+  #panel .kv b{color:var(--ink2);font-weight:500;margin-right:6px}
+  #panel pre{white-space:pre-wrap;font:11px/1.6 ui-monospace,monospace;background:#f8fafc;border:1px solid var(--line);
+             border-radius:8px;padding:10px;margin-top:8px}
+  #panel .x{float:right;cursor:pointer;color:var(--ink2);font-size:16px}
+  #empty{position:absolute;inset:0;display:none;place-items:center;color:var(--ink2)}
+</style>
+</head>
+<body>
+<header>
+  <a class="back" href="javascript:history.back()">←</a>
+  <h1 id="title">探索图谱</h1>
+  <span class="st" id="st"></span>
+  <span class="src" id="src"></span>
+</header>
+<div id="wrap">
+  <div id="canvas">
+    <svg id="edges"></svg>
+    <div id="cards"></div>
+  </div>
+  <div id="legend">
+    <div class="row" id="kindChips"></div>
+    <div class="row">
+      <span class="chip"><span class="ic" style="background:var(--e-spawn)"></span>spawns</span>
+      <span class="chip"><span class="ic" style="background:var(--e-chain)"></span>intent chain</span>
+      <span class="chip"><span class="ic" style="background:var(--e-yield)"></span>yields</span>
+      <span class="chip"><span class="ic" style="background:var(--e-prove)"></span>proves</span>
+      <span class="chip"><span class="ic" style="background:var(--e-derive)"></span>derived</span>
+    </div>
+  </div>
+  <div id="zoom">
+    <button id="zin">+</button><button id="zout">−</button><button id="zfit">⤢</button>
+  </div>
+  <canvas id="mini" width="200" height="124"></canvas>
+  <div id="panel"><span class="x" onclick="panel.classList.remove('show')">✕</span><div id="pbody"></div></div>
+  <div id="empty">该任务还没有探索图谱数据</div>
+</div>
+<script>
+const TASK_ID = location.pathname.match(/(\d+)\/graph-view/)[1];
+const KIND_COLOR = {start:'#64748b',goal:'#f59e0b',intent:'#3b82f6',fact:'#10b981',
+                    finding:'#ef4444',hint:'#8b5cf6',digest:'#14b8a6'};
+const KIND_NAME  = {start:'Start',goal:'Goal',intent:'Intent',fact:'Fact',
+                    finding:'Vulnerability',hint:'Hint',digest:'Digest'};
+const EDGE_COLOR = {spawn:'#10b981',yields:'#f59e0b',prove:'#ef4444',chain:'#6366f1',
+                    derived_from:'#94a3b8',derived:'#94a3b8',yield:'#f59e0b',prove2:'#ef4444'};
+const CARD_W=230, CARD_H=84, COL_GAP=96, ROW_GAP=20, MARGIN=40;
+const wrap=document.getElementById('wrap'), canvas=document.getElementById('canvas'),
+      svg=document.getElementById('edges'), cardsEl=document.getElementById('cards'),
+      panel=document.getElementById('panel'), pbody=document.getElementById('pbody');
+let nodes=[], edges=[], pos={}, scale=1, tx=0, ty=0, sel=null;
+let kindOff = {};
+
+function auth(){ try{ const t=localStorage.getItem('ap_token'); return t?{'Authorization':'Bearer '+t}:{}; }catch(e){return {};} }
+
+async function load(){
+  const r = await fetch('/api/tasks/'+TASK_ID+'/exploration', {headers: auth()});
+  const d = await r.json();
+  document.getElementById('title').textContent = (d.nodes[0]&&d.nodes[0].title!=='任务起点') ? '探索图谱 · 任务 '+TASK_ID : '探索图谱 · 任务 '+TASK_ID;
+  const st = document.getElementById('st');
+  st.textContent = d.task_status==='running' ? '进行中' : (d.task_status||'');
+  document.getElementById('src').textContent = '数据源：' + (localStorage.getItem('argus_graph_src_'+TASK_ID)==='stored' ? '结构化探索图' : '日志推导');
+  nodes = d.nodes.map(n => ({...n, kind: KIND_COLOR[n.type] ? n.type : 'fact'}));
+  edges = d.edges.map(e => ({...e}));
+  if(!nodes.length){ document.getElementById('empty').style.display='grid'; return; }
+  layout(); render(); drawMini(); fit();
+}
+
+function buildAdj(){
+  const out = {}, inn = {};
+  nodes.forEach(n => { out[n.id]=[]; inn[n.id]=[]; });
+  edges.forEach(e => { if(out[e.source]){ out[e.source].push(e.target); inn[e.target].push(e.source); } });
+  return {out, inn};
+}
+
+function layout(){
+  const {out} = buildAdj();
+  const depth = {};
+  // 最长路径分层（图是自根可达的树/DAG；用松弛迭代防环）
+  nodes.forEach(n => depth[n.id] = 0);
+  for(let pass=0; pass<nodes.length; pass++){
+    let changed = false;
+    for(const e of edges){
+      if(depth[e.target] !== undefined && depth[e.target] < depth[e.source] + 1){
+        depth[e.target] = depth[e.source] + 1; changed = true;
+      }
+    }
+    if(!changed) break;
+  }
+  const colN = {};
+  for(const n of nodes){
+    const d = depth[n.id] || 0;
+    n._depth = d;
+    n._row = (colN[d] = (colN[d] || 0) + 1) - 1;
+  }
+  const colH = {};
+  for(const n of nodes){ colH[n._depth] = Math.max(colH[n._depth]||0, n._row+1); }
+  for(const n of nodes){
+    const x = MARGIN + n._depth * (CARD_W + COL_GAP);
+    const colTop = (colH[n._depth]-1) * (CARD_H+ROW_GAP) / 2;
+    const y = MARGIN + n._row * (CARD_H+ROW_GAP) - colTop + 140;
+    pos[n.id] = {x, y};
+  }
+}
+
+function nodeById(id){ return nodes.find(n => n.id === id); }
+
+function edgeColor(rel){
+  const k = (rel||'').toLowerCase();
+  if(k.includes('spawn')) return '#10b981';
+  if(k.includes('chain')) return '#6366f1';
+  if(k.includes('yield')) return '#f59e0b';
+  if(k.includes('prove')) return '#ef4444';
+  return '#94a3b8';
+}
+
+function render(){
+  let html = '', paths = '';
+  const kindOffAny = Object.keys(kindOff).length > 0;
+  for(const e of edges){
+    const a = pos[e.source], b = pos[e.target];
+    if(!a || !b) continue;
+    const x1 = a.x+CARD_W, y1 = a.y+CARD_H/2, x2 = b.x, y2 = b.y+CARD_H/2;
+    const mx = Math.max(40, (x2-x1)/2);
+    const color = edgeColor(e.etype);
+    paths += `<path d="M ${x1} ${y1} C ${x1+mx} ${y1}, ${x2-mx} ${y2}, ${x2} ${y2}" fill="none" stroke="${color}" stroke-width="1.4" opacity="0.75"/>`;
+  }
+  svg.setAttribute('width', 20000); svg.setAttribute('height', 6000);
+  svg.innerHTML = paths;
+  for(const n of nodes){
+    const p = pos[n.id], color = KIND_COLOR[n.kind] || '#64748b';
+    const st = n.status || '';
+    const badge = st ? `<span class="badge ${st}">${st}</span>` : '';
+    const ref = n.ref ? `<span>#${n.ref}</span>` : '';
+    html += `<div class="card ${kindOff[n.kind]?'hidden':''}" id="c-${n.id}"
+      style="left:${p.x}px;top:${p.y}px;border-left-color:${color}" data-kind="${n.kind}" data-id="${n.id}">
+      <div class="t">${esc(n.title)}</div>
+      <div class="d">${esc(firstLines(n.detail))}</div>
+      <div class="m"><span class="ic" style="width:8px;height:8px;border-radius:50%;background:${color}"></span>
+        ${KIND_NAME[n.kind]||n.kind} ${badge} ${ref}</div>
+    </div>`;
+  }
+  cardsEl.innerHTML = html;
+  cardsEl.querySelectorAll('.card').forEach(el => {
+    el.addEventListener('click', () => show(el.dataset.id, el));
+  });
+  applyKindFilter();
+}
+
+function show(id, el){
+  if(sel) sel.classList.remove('sel');
+  sel = el; el.classList.add('sel');
+  const n = nodeById(id);
+  pbody.innerHTML = `<span class="x" onclick="panel.classList.remove('show')">✕</span>
+    <h2 style="color:${KIND_COLOR[n.kind]}">${esc(n.title)}</h2>
+    <div class="kv"><b>类型</b>${KIND_NAME[n.kind]||n.kind}</div>
+    <div class="kv"><b>状态</b>${n.status||'-'}</div>
+    ${n.ref?`<div class="kv"><b>发现</b>#${n.ref}（发现页可查）</div>`:''}
+    ${n.priority?`<div class="kv"><b>优先级</b>${n.priority}</div>`:''}
+    <pre>${esc(n.detail||'')}</pre>`;
+  panel.classList.add('show');
+}
+
+function applyKindFilter(){
+  const vis = {};
+  cardsEl.querySelectorAll('.card').forEach(el => {
+    const off = !!kindOff[el.dataset.kind];
+    el.classList.toggle('hidden', off);
+    vis[el.dataset.id] = !off;
+  });
+  svg.querySelectorAll('path').forEach((p, i) => {
+    const e = edges[i]; if(!e) return;
+    const on = vis[e.source] && vis[e.target];
+    p.style.display = on ? '' : 'none';
+  });
+}
+
+// —— 图例 chips（点击切换显隐）——
+const kindChips = document.getElementById('kindChips');
+Object.entries(KIND_NAME).forEach(([k, name]) => {
+  const s = document.createElement('span');
+  s.className = 'chip';
+  s.innerHTML = `<span class="ic" style="background:${KIND_COLOR[k]}"></span>${name}`;
+  s.onclick = () => { kindOff[k] = !kindOff[k]; s.classList.toggle('off', !!kindOff[k]); applyKindFilter(); };
+  kindChips.appendChild(s);
+});
+
+// —— pan / zoom ——
+function apply(){ canvas.style.transform = `translate(${tx}px,${ty}px) scale(${scale})`; }
+wrap.addEventListener('wheel', e => {
+  e.preventDefault();
+  const dz = e.deltaY < 0 ? 1.12 : 1/1.12;
+  const rect = wrap.getBoundingClientRect();
+  const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+  tx = mx - (mx - tx) * dz; ty = my - (my - ty) * dz;
+  scale = Math.min(2.5, Math.max(0.08, scale * dz));
+  apply();
+}, {passive:false});
+let drag = null;
+wrap.addEventListener('mousedown', e => {
+  if(e.target.closest('.card') || e.target.closest('#legend') || e.target.closest('#panel')) return;
+  drag = {x: e.clientX, y: e.clientY, tx, ty}; wrap.classList.add('drag');
+});
+window.addEventListener('mousemove', e => {
+  if(!drag) return;
+  tx = drag.tx + e.clientX - drag.x; ty = drag.ty + e.clientY - drag.y; apply();
+});
+window.addEventListener('mouseup', () => { drag = null; wrap.classList.remove('drag'); });
+document.getElementById('zin').onclick = () => { scale = Math.min(2.5, scale*1.2); apply(); };
+document.getElementById('zout').onclick = () => { scale = Math.max(0.08, scale/1.2); apply(); };
+document.getElementById('zfit').onclick = fit;
+
+function bounds(){
+  let mx=1, my=1;
+  for(const p of Object.values(pos)){ mx = Math.max(mx, p.x+CARD_W+40); my = Math.max(my, p.y+CARD_H+40); }
+  return {w: mx, h: my};
+}
+function fit(){
+  const r = wrap.getBoundingClientRect();
+  if(!r.width || !r.height){ requestAnimationFrame(fit); return; } // 布局未就绪：下一帧再算
+  const b = bounds();
+  scale = Math.max(0.05, Math.min(r.width/b.w, r.height/b.h, 1));
+  tx = (r.width - b.w*scale)/2; ty = (r.height - b.h*scale)/2 + 40;
+  apply(); drawMini();
+}
+
+// —— minimap ——
+const mini = document.getElementById('mini'), mctx = mini.getContext('2d');
+function drawMini(){
+  mctx.clearRect(0,0,200,124);
+  const b = bounds();
+  const k = Math.min(184/b.w, 108/b.h);
+  for(const n of nodes){
+    const p = pos[n.id];
+    mctx.fillStyle = KIND_COLOR[n.kind] || '#64748b';
+    mctx.fillRect(8 + p.x*k, 8 + p.y*k, Math.max(2, CARD_W*k), Math.max(2, CARD_H*k));
+  }
+}
+
+function esc(s){ return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+function firstLines(d){
+  if(!d) return '';
+  const t = d.replace(/\n+/g,' ⏎ ');
+  return t.length > 130 ? t.slice(0,130) + '…' : t;
+}
+
+load().catch(e => {
+  document.getElementById('empty').style.display = 'grid';
+  document.getElementById('empty').textContent = '加载失败：' + e.message;
+});
+</script>
+</body>
+</html>
