@@ -11,13 +11,22 @@
     '.argusgv-header h1{font-size:15px;font-weight:600;margin:0}',
     '.argusgv-header .st{font-size:12px;padding:2px 10px;border-radius:999px;background:#eef2ff;color:#4f46e5}',
     '.argusgv-header .src{font-size:11px;color:#64748b}',
-    '.argusgv-wrap{position:relative;width:100%;height:calc(100% - 49px);overflow:hidden;cursor:grab;transform-origin:0 0;user-select:none;touch-action:none}',
+    // wrap 是变换层：绝不能 overflow:hidden——裁剪框会跟着 transform 缩放
+    // （scale 0.15 时绘制区只剩 146x72 小框，内容全被裁掉）。裁剪职责
+    // 在未变换的外层容器上（mount 时确保 container overflow:hidden）。
+    '.argusgv-wrap{position:relative;width:100%;height:calc(100% - 49px);cursor:grab;transform-origin:0 0;user-select:none;touch-action:none}',
     '.argusgv-wrap.drag{cursor:grabbing}',
     '.argusgv-edges{position:absolute;left:0;top:0;overflow:visible;pointer-events:none}',
     '.argusgv-card{position:absolute;width:230px;background:#fff;border:1px solid #e2e8f0;border-left:4px solid #64748b;border-radius:8px;padding:7px 9px 6px;cursor:move;box-shadow:0 1px 3px rgba(15,23,42,.08)}',
     '.argusgv-card:hover{box-shadow:0 4px 12px rgba(15,23,42,.16)}',
     '.argusgv-card.sel{outline:2px solid #4f46e5}',
     '.argusgv-card.hidden{display:none}',
+    // 总览紧凑模式（scale<0.4）：完整卡片缩成不可读的白点，改渲染为
+    // 槽位内居中的彩色色块（ARTEX 总览样式）——结构形状与类型配色可辨，
+    // 放大后自动恢复完整卡片。
+    '.argusgv-overview .argusgv-card .t,.argusgv-overview .argusgv-card .d,.argusgv-overview .argusgv-card .m{display:none}',
+    '.argusgv-overview .argusgv-card{width:150px;height:44px;margin:20px 0 0 40px;padding:0;' +
+      'border:1px solid transparent;border-left-width:6px;border-radius:5px;overflow:hidden;}',
     '.argusgv-card .t{font-weight:600;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
     '.argusgv-card .d{font-size:11px;color:#64748b;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;margin-top:2px}',
     '.argusgv-card .m{display:flex;gap:6px;margin-top:4px;font-size:10px;color:#64748b;align-items:center}',
@@ -68,6 +77,11 @@
       st.textContent = CSS;
       document.head.appendChild(st);
     }
+    // 图例/缩放钮/minimap/详情面板挂在容器（wrap 的兄弟），绝不进 wrap——
+    // wrap 是变换层，absolute 子元素会跟着画布缩放平移（缩小视图时全部
+    // 挤到画面中间且变小）。
+    if (getComputedStyle(container).position === 'static') container.style.position = 'relative';
+    if (getComputedStyle(container).overflow !== 'hidden') container.style.overflow = 'hidden';
     container.innerHTML =
       (opts.noHeader ? '' :
       '<div class="argusgv-header"><h1>探索图谱 · 任务 ' + taskId + '</h1>' +
@@ -75,6 +89,7 @@
       '<div class="argusgv-wrap argusgv-canvas" data-ref="wrap">' +
       '<svg class="argusgv-edges" data-ref="edges"></svg>' +
       '<div data-ref="cards"></div>' +
+      '</div>' +
       '<div class="argusgv-legend" data-ref="legend"><div class="row" data-ref="chips"></div>' +
       '<div class="row">' +
       chip('spawn','#10b981','spawns') + chip('chain','#6366f1','intent chain') +
@@ -84,8 +99,7 @@
       '<button data-ref="zin">+</button><button data-ref="zout">−</button><button data-ref="zfit">⤢</button></div>' +
       '<canvas class="argusgv-mini" data-ref="mini" width="200" height="124"></canvas>' +
       '<div class="argusgv-panel" data-ref="panel"><span class="x" data-ref="px">✕</span><div data-ref="pbody"></div></div>' +
-      '<div class="argusgv-empty" data-ref="empty">该任务还没有探索图谱数据</div>' +
-      '</div>';
+      '<div class="argusgv-empty" data-ref="empty">该任务还没有探索图谱数据</div>';
     var $ = function(ref){ return container.querySelector('[data-ref="'+ref+'"]'); };
     var wrap = $('wrap'), svg = $('edges'), cardsEl = $('cards'), panel = $('panel'),
         pbody = $('pbody'), mini = $('mini'), mctx = mini.getContext('2d');
@@ -113,12 +127,16 @@
           });
           edges = (d.edges || []).map(function(e){ return Object.assign({}, e); });
           if (!nodes.length) { $('empty').style.display = 'grid'; return; }
-          layout(); render(); drawMini(); focusStart();
+          layout(); render(); drawMini(); fit();
         });
     }
 
+    // 布局：深度分层 + 蛇形分带换行。长链（日志推导图可达数百深度）不分带
+    // 时整图宽达数万像素，「看不全」；每 BAND_COLS 列折返一带、奇数带反向，
+    // 连续深度垂直相邻（跨带边短，不横穿画面）。
+    var BAND_COLS = 20, BAND_GAP = 150;
     function layout(){
-      var out = {}, depth = {}, colN = {}, colH = {};
+      var out = {}, depth = {}, colN = {};
       nodes.forEach(function(n){ out[n.id] = []; depth[n.id] = 0; });
       edges.forEach(function(e){ if (out[e.source]) out[e.source].push(e.target); });
       for (var pass = 0; pass < nodes.length; pass++) {
@@ -132,14 +150,16 @@
       }
       nodes.forEach(function(n){
         n._depth = depth[n.id] || 0;
-        colN[n._depth] = (colN[n._depth] || 0) + 1;
-        n._row = colN[n._depth] - 1;
+        n._band = Math.floor(n._depth / BAND_COLS);
+        n._col = n._depth % BAND_COLS;
+        if (n._band % 2 === 1) n._col = BAND_COLS - 1 - n._col; // 蛇形反向
+        var key = n._band + ':' + n._col;
+        n._row = colN[key] || 0;
+        colN[key] = n._row + 1;
       });
       nodes.forEach(function(n){
-        var x = MARGIN + n._depth * (CARD_W + COL_GAP);
-        var colTop = (colH[n._depth] !== undefined ? colH[n._depth] : 0);
-        colH[n._depth] = Math.max(colH[n._depth] || 0, n._row + 1);
-        var y = MARGIN + n._row * (CARD_H + ROW_GAP) + 140;
+        var x = MARGIN + n._col * (CARD_W + COL_GAP);
+        var y = MARGIN + n._band * (CARD_H + BAND_GAP) + n._row * (CARD_H + ROW_GAP) + 60;
         pos[n.id] = { x: x, y: y };
       });
     }
@@ -225,6 +245,7 @@
     }
     function applyT(){
       wrap.style.transform = 'translate(' + tx + 'px,' + ty + 'px) scale(' + scale + ')';
+      wrap.classList.toggle('argusgv-overview', scale < 0.4);
     }
     function fit(){
       var r = wrap.getBoundingClientRect();
@@ -234,21 +255,9 @@
       tx = (r.width - b.w*scale)/2; ty = (r.height - b.h*scale)/2 + 40;
       applyT(); drawMini();
     }
-    // focusStart 初始视图：按高度适配（卡片可读），锚定最左列（起点/目标）——
-    // 用户横向滚动推进时间线；minimap 保留全貌。大图（数百节点）不再缩成
-    // 一条不可读的细线。
-    function focusStart(){
-      var r = wrap.getBoundingClientRect();
-      if (!r.width || !r.height) { requestAnimationFrame(focusStart); return; }
-      var b = bounds();
-      scale = Math.max(0.3, Math.min(r.height/b.h, 1));
-      tx = 16 - MARGIN*scale;
-      var startN = null;
-      nodes.forEach(function(n){ if (!startN || n._depth < startN._depth) startN = n; });
-      var sy = startN ? (pos[startN.id].y + CARD_H/2) : MARGIN;
-      ty = r.height/2 - sy*scale;
-      applyT(); drawMini();
-    }
+    // focusStart 废弃：初始只锚定起点列，用户「链路内容看不全」。
+    // 初始视图 = 全图总览（fit）：整条链路一览无余（ARTEX 式），细节
+    // 用滚轮/拖拽推进。数百节点时 fit 会小，但结构形状与配色仍可辨。
     function drawMini(){
       var b = bounds(), k = Math.min(184/b.w, 108/b.h);
       mctx.clearRect(0,0,200,124);
