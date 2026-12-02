@@ -17,9 +17,21 @@ import (
 //go:embed graph_view.html
 var graphViewHTML string
 
+//go:embed graph_viewer.js
+var graphViewerJS []byte
+
 // GraphView GET /api/tasks/{id}/graph-view — 探索图谱查看页（HTML）。
 func (a *API) GraphView(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(200)
 	_, _ = w.Write([]byte(graphViewHTML))
+}
+
+// GraphViewerJS GET /argus-graph-viewer.js — 渲染器脚本（standalone 页与
+// SPA 注入按钮共用）。
+func (a *API) GraphViewerJS(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(200)
+	_, _ = w.Write(graphViewerJS)
 }

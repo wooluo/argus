@@ -1,0 +1,295 @@
+// argus 探索图谱渲染器（自包含、可挂载）：
+//   ArgusGraphViewer.mount(container, taskId)
+// 容器需为定位元素（position 非 static）；渲染器自行注入样式并填满容器。
+// 数据源：GET /api/tasks/{taskId}/exploration（结构化探索图优先，老任务
+// 日志推导回退）；鉴权从同源 localStorage 读 ap_token。
+(function () {
+  if (window.ArgusGraphViewer) return;
+  var CSS = [
+    '.argusgv{background:#f6f7fb;color:#0f172a;font:13px/1.5 -apple-system,"PingFang SC","Segoe UI",sans-serif;position:relative;width:100%;height:100%;overflow:hidden}',
+    '.argusgv-header{display:flex;align-items:center;gap:10px;padding:10px 16px;background:#fff;border-bottom:1px solid #e2e8f0}',
+    '.argusgv-header h1{font-size:15px;font-weight:600;margin:0}',
+    '.argusgv-header .st{font-size:12px;padding:2px 10px;border-radius:999px;background:#eef2ff;color:#4f46e5}',
+    '.argusgv-header .src{font-size:11px;color:#64748b}',
+    '.argusgv-wrap{position:relative;width:100%;height:calc(100% - 49px);overflow:hidden;cursor:grab;transform-origin:0 0}',
+    '.argusgv-wrap.drag{cursor:grabbing}',
+    '.argusgv-edges{position:absolute;left:0;top:0;overflow:visible;pointer-events:none}',
+    '.argusgv-card{position:absolute;width:230px;background:#fff;border:1px solid #e2e8f0;border-left:4px solid #64748b;border-radius:8px;padding:7px 9px 6px;cursor:pointer;box-shadow:0 1px 3px rgba(15,23,42,.08);transition:box-shadow .15s}',
+    '.argusgv-card:hover{box-shadow:0 4px 12px rgba(15,23,42,.16)}',
+    '.argusgv-card.sel{outline:2px solid #4f46e5}',
+    '.argusgv-card.hidden{display:none}',
+    '.argusgv-card .t{font-weight:600;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+    '.argusgv-card .d{font-size:11px;color:#64748b;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;margin-top:2px}',
+    '.argusgv-card .m{display:flex;gap:6px;margin-top:4px;font-size:10px;color:#64748b;align-items:center}',
+    '.argusgv-card .badge{padding:0 6px;border-radius:999px;background:#f1f5f9}',
+    '.argusgv-card .badge.open{background:#fef3c7;color:#92400e}',
+    '.argusgv-card .badge.blocked,.argusgv-card .badge.stopped,.argusgv-card .badge.err{background:#fee2e2;color:#991b1b}',
+    '.argusgv-card .anchor{max-width:110px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+    '.argusgv-legend{position:absolute;left:16px;top:14px;background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:9px 12px;display:flex;flex-direction:column;gap:6px;box-shadow:0 1px 4px rgba(15,23,42,.08);z-index:5;user-select:none}',
+    '.argusgv-legend .row{display:flex;gap:12px;flex-wrap:wrap}',
+    '.argusgv-chip{display:flex;align-items:center;gap:5px;font-size:11px;cursor:pointer;color:#64748b}',
+    '.argusgv-chip.off{opacity:.35}',
+    '.argusgv-chip .ic{width:10px;height:10px;border-radius:3px}',
+    '.argusgv-zoom{position:absolute;left:16px;bottom:16px;display:flex;flex-direction:column;gap:4px;z-index:5}',
+    '.argusgv-zoom button{width:30px;height:30px;border:1px solid #e2e8f0;background:#fff;border-radius:7px;font-size:15px;cursor:pointer;color:#64748b}',
+    '.argusgv-mini{position:absolute;right:16px;bottom:16px;width:200px;height:124px;background:#fff;border:1px solid #e2e8f0;border-radius:10px;box-shadow:0 1px 4px rgba(15,23,42,.08);z-index:5}',
+    '.argusgv-panel{position:absolute;right:0;top:0;bottom:0;width:340px;background:#fff;border-left:1px solid #e2e8f0;padding:16px;overflow:auto;transform:translateX(100%);transition:transform .2s;z-index:8}',
+    '.argusgv-panel.show{transform:none}',
+    '.argusgv-panel h2{font-size:14px;margin-bottom:8px}',
+    '.argusgv-panel .kv{font-size:12px;margin-bottom:6px}',
+    '.argusgv-panel .kv b{color:#64748b;font-weight:500;margin-right:6px}',
+    '.argusgv-panel pre{white-space:pre-wrap;font:11px/1.6 ui-monospace,monospace;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:10px;margin-top:8px}',
+    '.argusgv-panel .x{float:right;cursor:pointer;color:#64748b;font-size:16px}',
+    '.argusgv-empty{position:absolute;inset:0;display:none;place-items:center;color:#64748b}'
+  ].join('\n');
+
+  var KIND_COLOR = { start:'#64748b', goal:'#f59e0b', intent:'#3b82f6', fact:'#10b981',
+                     finding:'#ef4444', hint:'#8b5cf6', digest:'#14b8a6' };
+  var KIND_NAME  = { start:'Start', goal:'Goal', intent:'Intent', fact:'Fact',
+                     finding:'Vulnerability', hint:'Hint', digest:'Digest' };
+  var CARD_W=230, CARD_H=84, COL_GAP=96, ROW_GAP=20, MARGIN=40;
+
+  function esc(s){ return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+  function firstLines(d){
+    if(!d) return '';
+    var t = d.replace(/\n+/g,' ⏎ ');
+    return t.length > 130 ? t.slice(0,130) + '…' : t;
+  }
+  function auth(){
+    try { var t = localStorage.getItem('ap_token');
+      return t ? { 'Authorization': 'Bearer ' + t } : {}; } catch(e){ return {}; }
+  }
+
+  function mount(container, taskId, opts) {
+    opts = opts || {};
+    if (document.getElementById('argusgv-style') === null) {
+      var st = document.createElement('style');
+      st.id = 'argusgv-style';
+      st.textContent = CSS;
+      document.head.appendChild(st);
+    }
+    container.innerHTML =
+      (opts.noHeader ? '' :
+      '<div class="argusgv-header"><h1>探索图谱 · 任务 ' + taskId + '</h1>' +
+      '<span class="st" data-ref="st"></span><span class="src" data-ref="src"></span></div>') +
+      '<div class="argusgv-wrap argusgv-canvas" data-ref="wrap">' +
+      '<svg class="argusgv-edges" data-ref="edges"></svg>' +
+      '<div data-ref="cards"></div>' +
+      '<div class="argusgv-legend" data-ref="legend"><div class="row" data-ref="chips"></div>' +
+      '<div class="row">' +
+      chip('spawn','#10b981','spawns') + chip('chain','#6366f1','intent chain') +
+      chip('yields','#f59e0b','yields') + chip('prove','#ef4444','proves') +
+      chip('derived','#94a3b8','derived') + '</div></div>' +
+      '<div class="argusgv-zoom" data-ref="zoom">' +
+      '<button data-ref="zin">+</button><button data-ref="zout">−</button><button data-ref="zfit">⤢</button></div>' +
+      '<canvas class="argusgv-mini" data-ref="mini" width="200" height="124"></canvas>' +
+      '<div class="argusgv-panel" data-ref="panel"><span class="x" data-ref="px">✕</span><div data-ref="pbody"></div></div>' +
+      '<div class="argusgv-empty" data-ref="empty">该任务还没有探索图谱数据</div>' +
+      '</div>';
+    var $ = function(ref){ return container.querySelector('[data-ref="'+ref+'"]'); };
+    var wrap = $('wrap'), svg = $('edges'), cardsEl = $('cards'), panel = $('panel'),
+        pbody = $('pbody'), mini = $('mini'), mctx = mini.getContext('2d');
+    var nodes = [], edges = [], pos = {}, scale = 1, tx = 0, ty = 0, sel = null, kindOff = {};
+
+    function chip(cls, color, name){
+      return '<span class="argusgv-chip"><span class="ic" style="background:'+color+'"></span>'+name+'</span>';
+    }
+
+    function apply(){
+      wrap.style.transform = 'translate(' + tx + 'px,' + ty + 'px) scale(' + scale + ')';
+    }
+
+    function load(){
+      return fetch('/api/tasks/' + taskId + '/exploration', { headers: auth() })
+        .then(function(r){ return r.json(); })
+        .then(function(d){
+          // noHeader 模式下头部元素不存在，跳过更新
+          var st = $('st');
+          if (st) st.textContent = d.task_status === 'running' ? '进行中' : (d.task_status || '');
+          var srcEl = $('src');
+          if (srcEl) srcEl.textContent = '数据源：' + (d.source === 'stored' ? '结构化探索图' : '日志推导');
+          nodes = (d.nodes || []).map(function(n){
+            return Object.assign({}, n, { kind: KIND_COLOR[n.type] ? n.type : 'fact' });
+          });
+          edges = (d.edges || []).map(function(e){ return Object.assign({}, e); });
+          if (!nodes.length) { $('empty').style.display = 'grid'; return; }
+          layout(); render(); drawMini(); fit();
+        });
+    }
+
+    function layout(){
+      var out = {}, depth = {}, colN = {}, colH = {};
+      nodes.forEach(function(n){ out[n.id] = []; depth[n.id] = 0; });
+      edges.forEach(function(e){ if (out[e.source]) out[e.source].push(e.target); });
+      for (var pass = 0; pass < nodes.length; pass++) {
+        var changed = false;
+        edges.forEach(function(e){
+          if (depth[e.target] !== undefined && depth[e.target] < depth[e.source] + 1) {
+            depth[e.target] = depth[e.source] + 1; changed = true;
+          }
+        });
+        if (!changed) break;
+      }
+      nodes.forEach(function(n){
+        n._depth = depth[n.id] || 0;
+        colN[n._depth] = (colN[n._depth] || 0) + 1;
+        n._row = colN[n._depth] - 1;
+      });
+      nodes.forEach(function(n){
+        var x = MARGIN + n._depth * (CARD_W + COL_GAP);
+        var colTop = (colH[n._depth] !== undefined ? colH[n._depth] : 0);
+        colH[n._depth] = Math.max(colH[n._depth] || 0, n._row + 1);
+        var y = MARGIN + n._row * (CARD_H + ROW_GAP) + 140;
+        pos[n.id] = { x: x, y: y };
+      });
+    }
+
+    function render(){
+      var paths = '', html = '';
+      edges.forEach(function(e){
+        var a = pos[e.source], b = pos[e.target];
+        if (!a || !b) return;
+        var x1 = a.x + CARD_W, y1 = a.y + CARD_H/2, x2 = b.x, y2 = b.y + CARD_H/2;
+        var mx = Math.max(40, (x2 - x1)/2);
+        var color = edgeColor(e.etype);
+        paths += '<path d="M ' + x1 + ' ' + y1 + ' C ' + (x1+mx) + ' ' + y1 + ', ' + (x2-mx) + ' ' + y2 + ', ' + x2 + ' ' + y2 +
+                 '" fill="none" stroke="' + color + '" stroke-width="1.4" opacity="0.75"/>';
+      });
+      svg.setAttribute('width', 20000); svg.setAttribute('height', 6000);
+      svg.innerHTML = paths;
+      nodes.forEach(function(n){
+        var p = pos[n.id], color = KIND_COLOR[n.kind] || '#64748b';
+        var st = n.status || '';
+        var badge = st ? '<span class="badge ' + st + '">' + esc(st) + '</span>' : '';
+        var ref = n.ref ? '<span>#' + n.ref + '</span>' : '';
+        html += '<div class="argusgv-card" id="c-' + n.id + '" data-kind="' + n.kind + '" data-id="' + n.id + '"' +
+          ' style="left:' + p.x + 'px;top:' + p.y + 'px;border-left-color:' + color + '">' +
+          '<div class="t">' + esc(n.title) + '</div>' +
+          '<div class="d">' + esc(firstLines(n.detail)) + '</div>' +
+          '<div class="m"><span style="width:8px;height:8px;border-radius:50%;background:' + color + '"></span>' +
+          (KIND_NAME[n.kind]||n.kind) + ' ' + badge + ' ' + ref + '</div></div>';
+      });
+      cardsEl.innerHTML = html;
+      cardsEl.querySelectorAll('.argusgv-card').forEach(function(el){
+        el.addEventListener('click', function(){ show(el.dataset.id, el); });
+      });
+      applyKindFilter();
+    }
+
+    function edgeColor(rel){
+      var k = (rel||'').toLowerCase();
+      if (k.indexOf('spawn') >= 0) return '#10b981';
+      if (k.indexOf('chain') >= 0) return '#6366f1';
+      if (k.indexOf('yield') >= 0) return '#f59e0b';
+      if (k.indexOf('prove') >= 0) return '#ef4444';
+      return '#94a3b8';
+    }
+
+    function applyKindFilter(){
+      var vis = {};
+      cardsEl.querySelectorAll('.argusgv-card').forEach(function(el){
+        var off = !!kindOff[el.dataset.kind];
+        el.classList.toggle('hidden', off);
+        vis[el.dataset.id] = !off;
+      });
+      svg.querySelectorAll('path').forEach(function(p, i){
+        var e = edges[i]; if (!e) return;
+        var on = vis[e.source] && vis[e.target];
+        p.style.display = on ? '' : 'none';
+      });
+    }
+
+    function show(id, el){
+      if (sel) sel.classList.remove('sel');
+      sel = el; el.classList.add('sel');
+      var n = null;
+      nodes.forEach(function(x){ if (x.id === id) n = x; });
+      pbody.innerHTML = '<span class="x" data-ref="x">✕</span>' +
+        '<h2 style="color:' + (KIND_COLOR[n.kind]||'#64748b') + '">' + esc(n.title) + '</h2>' +
+        '<div class="kv"><b>类型</b>' + (KIND_NAME[n.kind]||n.kind) + '</div>' +
+        '<div class="kv"><b>状态</b>' + (n.status||'-') + '</div>' +
+        (n.ref ? '<div class="kv"><b>发现</b>#' + n.ref + '（发现页可查）</div>' : '') +
+        (n.priority ? '<div class="kv"><b>优先级</b>' + n.priority + '</div>' : '') +
+        '<pre>' + esc(n.detail||'') + '</pre>';
+      panel.querySelector('.x').onclick = function(){ panel.classList.remove('show'); };
+      panel.classList.add('show');
+    }
+
+    function bounds(){
+      var mx = 1, my = 1;
+      Object.keys(pos).forEach(function(k){
+        mx = Math.max(mx, pos[k].x + CARD_W + 40);
+        my = Math.max(my, pos[k].y + CARD_H + 40);
+      });
+      return { w: mx, h: my };
+    }
+    function applyT(){
+      wrap.style.transform = 'translate(' + tx + 'px,' + ty + 'px) scale(' + scale + ')';
+    }
+    function fit(){
+      var r = wrap.getBoundingClientRect();
+      if (!r.width || !r.height) { requestAnimationFrame(fit); return; }
+      var b = bounds();
+      scale = Math.max(0.05, Math.min(r.width/b.w, r.height/b.h, 1));
+      tx = (r.width - b.w*scale)/2; ty = (r.height - b.h*scale)/2 + 40;
+      applyT(); drawMini();
+    }
+    function drawMini(){
+      var b = bounds(), k = Math.min(184/b.w, 108/b.h);
+      mctx.clearRect(0,0,200,124);
+      Object.keys(pos).forEach(function(id){
+        var p = pos[id], n = null;
+        nodes.forEach(function(x){ if (x.id === id) n = x; });
+        mctx.fillStyle = KIND_COLOR[n ? n.kind : 'fact'] || '#64748b';
+        mctx.fillRect(8 + p.x*k, 8 + p.y*k, Math.max(2, CARD_W*k), Math.max(2, CARD_H*k));
+      });
+    }
+
+    // chips（点击切换类型显隐）
+    var chipsEl = container.querySelector('[data-ref="chips"]');
+    Object.keys(KIND_NAME).forEach(function(k){
+      var s = document.createElement('span');
+      s.className = 'argusgv-chip';
+      s.innerHTML = '<span class="ic" style="background:' + KIND_COLOR[k] + '"></span>' + KIND_NAME[k];
+      s.onclick = function(){
+        kindOff[k] = !kindOff[k];
+        s.classList.toggle('off', !!kindOff[k]);
+        applyKindFilter();
+      };
+      chipsEl.appendChild(s);
+    });
+
+    wrap.addEventListener('wheel', function(e){
+      e.preventDefault();
+      var dz = e.deltaY < 0 ? 1.12 : 1/1.12;
+      var rect = wrap.getBoundingClientRect();
+      var mx2 = e.clientX - rect.left, my2 = e.clientY - rect.top;
+      tx = mx2 - (mx2 - tx) * dz; ty = my2 - (my2 - ty) * dz;
+      scale = Math.min(2.5, Math.max(0.08, scale * dz));
+      applyT();
+    }, { passive:false });
+    var drag = null;
+    wrap.addEventListener('mousedown', function(e){
+      if (e.target.closest('.argusgv-card')) return;
+      drag = { x: e.clientX, y: e.clientY, tx: tx, ty: ty };
+      wrap.classList.add('drag');
+    });
+    window.addEventListener('mousemove', function(e){
+      if (!drag) return;
+      tx = drag.tx + e.clientX - drag.x; ty = drag.ty + e.clientY - drag.y; applyT();
+    });
+    window.addEventListener('mouseup', function(){ drag = null; wrap.classList.remove('drag'); });
+    container.querySelector('[data-ref="zin"]').onclick = function(){ scale = Math.min(2.5, scale*1.2); applyT(); };
+    container.querySelector('[data-ref="zout"]').onclick = function(){ scale = Math.max(0.08, scale/1.2); applyT(); };
+    container.querySelector('[data-ref="zfit"]').onclick = fit;
+    container.querySelector('[data-ref="px"]').onclick = function(){ panel.classList.remove('show'); };
+
+    load().catch(function(e){
+      container.querySelector('[data-ref="empty"]').style.display = 'grid';
+      container.querySelector('[data-ref="empty"]').textContent =
+        '加载失败：' + e.message + '\n' + (e.stack || '').split('\n').slice(0, 4).join('\n');
+    });
+  }
+
+  window.ArgusGraphViewer = { mount: mount };
+})();

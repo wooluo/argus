@@ -56,7 +56,8 @@ func (h *uiExtInject) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body := cw.buf.Bytes()
 	if strings.Contains(ct, "text/html") && cw.code == http.StatusOK {
 		patched := bytes.Replace(body,
-			[]byte("</body>"), []byte(`<script src="/argus-ui-ext.js" defer></script></body>`), 1)
+			[]byte("</body>"),
+			[]byte(`<script src="/argus-graph-viewer.js?v=2" defer></script><script src="/argus-ui-ext.js" defer></script></body>`), 1)
 		cw.Header().Set("Content-Length", strconv.Itoa(len(patched)))
 		w.WriteHeader(cw.code)
 		_, _ = w.Write(patched)

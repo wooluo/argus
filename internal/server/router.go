@@ -247,6 +247,7 @@ func NewRouter(a *api.API, bus *events.Bus, am *auth.Middleware, nodeAuth *auth.
 
 	// 预构建前端的 UI 扩展脚本（公开静态资源）
 	r.Get("/argus-ui-ext.js", UIExtScript)
+	r.Get("/argus-graph-viewer.js", a.GraphViewerJS)
 	serveStatic(r, staticDir)
 	// SPA HTML 注入扩展脚本标签（探索图谱按钮）——包住整个 mux 含静态兜底
 	return &uiExtInject{next: r}
