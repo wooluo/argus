@@ -11,10 +11,10 @@
     '.argusgv-header h1{font-size:15px;font-weight:600;margin:0}',
     '.argusgv-header .st{font-size:12px;padding:2px 10px;border-radius:999px;background:#eef2ff;color:#4f46e5}',
     '.argusgv-header .src{font-size:11px;color:#64748b}',
-    '.argusgv-wrap{position:relative;width:100%;height:calc(100% - 49px);overflow:hidden;cursor:grab;transform-origin:0 0}',
+    '.argusgv-wrap{position:relative;width:100%;height:calc(100% - 49px);overflow:hidden;cursor:grab;transform-origin:0 0;user-select:none;touch-action:none}',
     '.argusgv-wrap.drag{cursor:grabbing}',
     '.argusgv-edges{position:absolute;left:0;top:0;overflow:visible;pointer-events:none}',
-    '.argusgv-card{position:absolute;width:230px;background:#fff;border:1px solid #e2e8f0;border-left:4px solid #64748b;border-radius:8px;padding:7px 9px 6px;cursor:pointer;box-shadow:0 1px 3px rgba(15,23,42,.08);transition:box-shadow .15s}',
+    '.argusgv-card{position:absolute;width:230px;background:#fff;border:1px solid #e2e8f0;border-left:4px solid #64748b;border-radius:8px;padding:7px 9px 6px;cursor:move;box-shadow:0 1px 3px rgba(15,23,42,.08)}',
     '.argusgv-card:hover{box-shadow:0 4px 12px rgba(15,23,42,.16)}',
     '.argusgv-card.sel{outline:2px solid #4f46e5}',
     '.argusgv-card.hidden{display:none}',
@@ -274,7 +274,10 @@
       chipsEl.appendChild(s);
     });
 
-    wrap.addEventListener('wheel', function(e){
+    // 滚轮缩放与空白平移都绑在 mount 容器（未变换、始终铺满面板）上——
+    // wrap 是变换层，其命中区域只覆盖内容包围盒，点到空白处事件不会
+    // 经过 wrap；容器稳定覆盖整个面板区域。
+    container.addEventListener('wheel', function(e){
       e.preventDefault();
       var dz = e.deltaY < 0 ? 1.12 : 1/1.12;
       var rect = wrap.getBoundingClientRect();
@@ -283,17 +286,73 @@
       scale = Math.min(2.5, Math.max(0.08, scale * dz));
       applyT();
     }, { passive:false });
-    var drag = null;
-    wrap.addEventListener('mousedown', function(e){
-      if (e.target.closest('.argusgv-card')) return;
-      drag = { x: e.clientX, y: e.clientY, tx: tx, ty: ty };
+    // 拖拽状态机：空白处按下 = 平移画布；卡片上按下 = 拖动该节点。
+    // 移动超过 4px 才算拖动（否则视为点击——点击卡片仍会打开详情）。
+    var dragSt = null;
+    var suppressCardClick = false;
+    container.addEventListener('mousedown', function(e){
+      if (e.button !== 0) return;
+      // 图例/缩放钮/minimap/详情面板/头部有自己的交互，不参与拖拽
+      if (e.target.closest && e.target.closest('.argusgv-legend,.argusgv-zoom,.argusgv-mini,.argusgv-panel,.argusgv-header')) return;
+      e.preventDefault(); // 防文本选择
+      var cardEl = e.target.closest('.argusgv-card');
+      var p = cardEl ? pos[cardEl.dataset.id] : null;
+      dragSt = {
+        mode: cardEl && p ? 'node' : 'pan',
+        id: cardEl ? cardEl.dataset.id : null,
+        sx: e.clientX, sy: e.clientY,
+        tx0: tx, ty0: ty,
+        px0: p ? p.x : 0, py0: p ? p.y : 0,
+        moved: false
+      };
       wrap.classList.add('drag');
     });
     window.addEventListener('mousemove', function(e){
-      if (!drag) return;
-      tx = drag.tx + e.clientX - drag.x; ty = drag.ty + e.clientY - drag.y; applyT();
+      if (!dragSt) return;
+      var dx = e.clientX - dragSt.sx, dy = e.clientY - dragSt.sy;
+      if (!dragSt.moved && Math.abs(dx) + Math.abs(dy) < 4) return;
+      if (!dragSt.moved) { dragSt.moved = true; suppressCardClick = dragSt.mode === 'node'; wrap.classList.add('drag'); }
+      if (dragSt.mode === 'pan') {
+        tx = dragSt.tx0 + dx; ty = dragSt.ty0 + dy; applyT();
+        drawMini();
+      } else {
+        var p = pos[dragSt.id]; if (!p) return;
+        p.x = dragSt.px0 + dx / scale; p.y = dragSt.py0 + dy / scale;
+        var el = cardsEl.querySelector('[data-id="' + dragSt.id + '"]');
+        if (el) { el.style.left = p.x + 'px'; el.style.top = p.y + 'px'; }
+        drawEdges(); drawMini();
+      }
     });
-    window.addEventListener('mouseup', function(){ drag = null; wrap.classList.remove('drag'); });
+    window.addEventListener('mouseup', function(){
+      if (dragSt && dragSt.moved) {
+        // 拖动结束抑制紧随的 click（防止误开节点详情）
+        suppressCardClick = true;
+        setTimeout(function(){ suppressCardClick = false; }, 0);
+      }
+      dragSt = null; wrap.classList.remove('drag');
+    });
+    cardsEl.addEventListener('click', function(e){
+      if (!suppressCardClick) return;
+      e.stopPropagation(); e.preventDefault();
+    }, true);
+    wrap.addEventListener('click', function(e){
+      if (!suppressCardClick) return;
+      e.stopPropagation();
+    }, true);
+
+    // drawEdges 按 pos 重画关系边（节点拖动后调用）
+    function drawEdges(){
+      var paths = '';
+      edges.forEach(function(e){
+        var a = pos[e.source], b = pos[e.target];
+        if (!a || !b) return;
+        var x1 = a.x + CARD_W, y1 = a.y + CARD_H/2, x2 = b.x, y2 = b.y + CARD_H/2;
+        var mx = Math.max(40, (x2 - x1)/2);
+        paths += '<path d="M ' + x1 + ' ' + y1 + ' C ' + (x1+mx) + ' ' + y1 + ', ' + (x2-mx) + ' ' + y2 + ', ' + x2 + ' ' + y2 +
+                 '" fill="none" stroke="' + edgeColor(e.etype) + '" stroke-width="1.4" opacity="0.75"/>';
+      });
+      svg.innerHTML = paths;
+    }
     container.querySelector('[data-ref="zin"]').onclick = function(){ scale = Math.min(2.5, scale*1.2); applyT(); };
     container.querySelector('[data-ref="zout"]').onclick = function(){ scale = Math.max(0.08, scale/1.2); applyT(); };
     container.querySelector('[data-ref="zfit"]').onclick = fit;

@@ -1,10 +1,14 @@
 package server
 
 // ui_ext.go: 预构建前端（dist，无源码）的 UI 扩展注入。
-// 手段：中间件捕获 SPA 入口 HTML 响应，在 </body> 前注入一段自愈脚本；
-// 脚本在页面里监听 DOM，发现「探索链路」tab 就在其旁插入「探索图谱」按钮，
-// 点击按当前项目解析最新任务并跳转 /api/tasks/{id}/graph-view（ARTEX 风格
-// 图谱页）。dist 文件本身不动——前端重新构建/升级后注入依然有效。
+//
+// 两个 body 级固定定位元素（不进 Vue 管理的 DOM 树，SPA 重渲染无法移除）：
+//   1. 「探索图谱」按钮——锚定在「探索链路」单选钮右侧，样式逐帧对齐
+//   2. 探索图谱覆盖层——点击按钮弹出，覆盖内容区（el-main），内嵌
+//      ArgusGraphViewer 渲染的图谱；✕ 关闭即回看板
+//
+// 注入手段：中间件捕获 SPA HTML 响应，在 </body> 前注入两个 script 标签；
+// dist 文件本身不动，前端重新构建/升级后注入依然有效。
 
 import (
 	"bytes"
@@ -14,26 +18,42 @@ import (
 	"strings"
 )
 
-//go:embed ui_ext.js
-var uiExtScript string
-
-
-// spaShell 是否可能是 SPA 入口/前端路由（无扩展名的非 API 路径）。
-func spaShell(path string) bool {
-	if strings.HasPrefix(path, "/api/") || path == "/api" {
+// spaShell 粗筛可能是 SPA 壳的路由：非 API、非本扩展脚本、非带扩展名的
+// 静态资源。真正的注入判定还看下游返回的 Content-Type 是否 text/html。
+func spaShell(p string) bool {
+	if strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, "/argus-") {
 		return false
 	}
-	if strings.HasPrefix(path, "/argus-ui-ext.js") {
-		return false
+	if i := strings.LastIndexByte(p, '.'); i > strings.LastIndexByte(p, '/') {
+		return false // 带扩展名（/assets/index-xxx.js 之类）
 	}
-	last := path
-	if i := strings.LastIndexByte(path, '/'); i >= 0 {
-		last = path[i+1:]
-	}
-	return !strings.Contains(last, ".")
+	return true
 }
 
-// uiExtInject 中间件：对 SPA HTML 响应注入扩展脚本标签。
+var (
+	//go:embed ui_ext.js
+	uiExtScript string
+	//go:embed graph_viewer.js
+	graphViewerJS []byte
+)
+
+// UIExtScript GET /argus-ui-ext.js — 注入的扩展脚本本体。
+func UIExtScript(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(200)
+	_, _ = w.Write([]byte(uiExtScript))
+}
+
+// GraphViewerJS GET /argus-graph-viewer.js — 图谱渲染器（覆盖层与独立页共用）。
+func GraphViewerJS(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(200)
+	_, _ = w.Write(graphViewerJS)
+}
+
+// uiExtInject 中间件：SPA HTML 响应注入扩展脚本标签（其余透传）。
 type uiExtInject struct {
 	next http.Handler
 }
@@ -44,11 +64,9 @@ func (h *uiExtInject) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.next.ServeHTTP(w, r)
 		return
 	}
-	// 捕获下一跳的响应：HTML 则注入后再写，其余原样透传
 	cw := &captureWriter{ResponseWriter: w}
 	h.next.ServeHTTP(cw, r)
 	if !cw.wroteHeader {
-		// 下一跳没写响应（404 兜底等）：交给默认处理
 		http.NotFound(w, r)
 		return
 	}
@@ -57,7 +75,7 @@ func (h *uiExtInject) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.Contains(ct, "text/html") && cw.code == http.StatusOK {
 		patched := bytes.Replace(body,
 			[]byte("</body>"),
-			[]byte(`<script src="/argus-graph-viewer.js?v=2" defer></script><script src="/argus-ui-ext.js" defer></script></body>`), 1)
+			[]byte(`<script src="/argus-graph-viewer.js" defer></script><script src="/argus-ui-ext.js" defer></script></body>`), 1)
 		cw.Header().Set("Content-Length", strconv.Itoa(len(patched)))
 		w.WriteHeader(cw.code)
 		_, _ = w.Write(patched)
@@ -87,12 +105,4 @@ func (w *captureWriter) Write(b []byte) (int, error) {
 		w.WriteHeader(http.StatusOK)
 	}
 	return w.buf.Write(b)
-}
-
-// UIExtScript GET /argus-ui-ext.js — 注入的扩展脚本本体。
-func UIExtScript(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.WriteHeader(200)
-	_, _ = w.Write([]byte(uiExtScript))
 }
