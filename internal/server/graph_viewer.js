@@ -17,7 +17,9 @@
     '.argusgv-wrap{position:relative;width:100%;height:calc(100% - 49px);cursor:grab;transform-origin:0 0;user-select:none;touch-action:none}',
     '.argusgv-wrap.drag{cursor:grabbing}',
     '.argusgv-edges{position:absolute;left:0;top:0;overflow:visible;pointer-events:none}',
-    '.argusgv-card{position:absolute;width:230px;background:#fff;border:1px solid #e2e8f0;border-left:4px solid #64748b;border-radius:8px;padding:7px 9px 6px;cursor:move;box-shadow:0 1px 3px rgba(15,23,42,.08)}',
+    // 卡片锁高（=布局 CARD_H）：高度若随内容浮动会压到下一行卡片（重叠）；
+    // 超出内容裁掉
+    '.argusgv-card{position:absolute;width:230px;height:84px;overflow:hidden;background:#fff;border:1px solid #e2e8f0;border-left:4px solid #64748b;border-radius:8px;padding:7px 9px 6px;cursor:move;box-shadow:0 1px 3px rgba(15,23,42,.08);box-sizing:border-box}',
     '.argusgv-card:hover{box-shadow:0 4px 12px rgba(15,23,42,.16)}',
     '.argusgv-card.sel{outline:2px solid #4f46e5}',
     '.argusgv-card.hidden{display:none}',
@@ -131,14 +133,20 @@
         });
     }
 
-    // 布局：深度分层 + 蛇形分带换行。长链（日志推导图可达数百深度）不分带
-    // 时整图宽达数万像素，「看不全」；每 BAND_COLS 列折返一带、奇数带反向，
-    // 连续深度垂直相邻（跨带边短，不横穿画面）。
+    // 布局：深度分层 + 蛇形分带换行 + 列内重心排序。长链（日志推导图可达
+    // 数百深度）不分带时整图宽达数万像素，「看不全」；每 BAND_COLS 列折返
+    // 一带、奇数带反向，连续深度垂直相邻（跨带边短，不横穿画面）。列内
+    // 多节点按父节点已放置位置的重心排序——同源子节点聚拢、边交叉少；
+    // 无父节点（根）排最前。
     var BAND_COLS = 20, BAND_GAP = 150;
     function layout(){
-      var out = {}, depth = {}, colN = {};
-      nodes.forEach(function(n){ out[n.id] = []; depth[n.id] = 0; });
-      edges.forEach(function(e){ if (out[e.source]) out[e.source].push(e.target); });
+      var depth = {}, parents = {};
+      nodes.forEach(function(n){ depth[n.id] = 0; parents[n.id] = []; });
+      edges.forEach(function(e){
+        if (depth[e.target] !== undefined && depth[e.source] !== undefined) {
+          parents[e.target].push(e.source);
+        }
+      });
       for (var pass = 0; pass < nodes.length; pass++) {
         var changed = false;
         edges.forEach(function(e){
@@ -153,15 +161,26 @@
         n._band = Math.floor(n._depth / BAND_COLS);
         n._col = n._depth % BAND_COLS;
         if (n._band % 2 === 1) n._col = BAND_COLS - 1 - n._col; // 蛇形反向
-        var key = n._band + ':' + n._col;
-        n._row = colN[key] || 0;
-        colN[key] = n._row + 1;
       });
-      nodes.forEach(function(n){
-        var x = MARGIN + n._col * (CARD_W + COL_GAP);
-        var y = MARGIN + n._band * (CARD_H + BAND_GAP) + n._row * (CARD_H + ROW_GAP) + 60;
-        pos[n.id] = { x: x, y: y };
+      var byDepth = {};
+      nodes.forEach(function(n){ (byDepth[n._depth] = byDepth[n._depth] || []).push(n); });
+      Object.keys(byDepth).map(Number).sort(function(a, b){ return a - b; }).forEach(function(d){
+        var arr = byDepth[d];
+        arr.sort(function(a, b){ return bary(a) - bary(b); });
+        arr.forEach(function(n, i){
+          n._row = i;
+          pos[n.id] = { x: MARGIN + n._col * (CARD_W + COL_GAP),
+            y: MARGIN + n._band * (CARD_H + BAND_GAP) + i * (CARD_H + ROW_GAP) + 60 };
+        });
       });
+      // 重心 = 父节点（深度必更小，位置已就绪）纵坐标均值；无父排最前
+      function bary(n){
+        var ps = parents[n.id].filter(function(p){ return pos[p]; });
+        if (!ps.length) return -1e9;
+        var s = 0;
+        ps.forEach(function(p){ s += pos[p].y; });
+        return s / ps.length;
+      }
     }
 
     function render(){
@@ -169,10 +188,14 @@
       edges.forEach(function(e){
         var a = pos[e.source], b = pos[e.target];
         if (!a || !b) return;
-        var x1 = a.x + CARD_W, y1 = a.y + CARD_H/2, x2 = b.x, y2 = b.y + CARD_H/2;
-        var mx = Math.max(40, (x2 - x1)/2);
+        // 蛇形奇数带流向右→左：连线端点跟着流向走（源左出/目标右入），
+        // 否则反向带里边会从卡片右侧出再绕回左侧目标、横穿卡片
+        var fwd = b.x >= a.x;
+        var x1 = fwd ? a.x + CARD_W : a.x, y1 = a.y + CARD_H/2;
+        var x2 = fwd ? b.x : b.x + CARD_W, y2 = b.y + CARD_H/2;
+        var mx = Math.max(40, Math.abs(x2 - x1)/2);
         var color = edgeColor(e.etype);
-        paths += '<path d="M ' + x1 + ' ' + y1 + ' C ' + (x1+mx) + ' ' + y1 + ', ' + (x2-mx) + ' ' + y2 + ', ' + x2 + ' ' + y2 +
+        paths += '<path d="M ' + x1 + ' ' + y1 + ' C ' + (x1 + (fwd ? mx : -mx)) + ' ' + y1 + ', ' + (x2 + (fwd ? -mx : mx)) + ' ' + y2 + ', ' + x2 + ' ' + y2 +
                  '" fill="none" stroke="' + color + '" stroke-width="1.4" opacity="0.75"/>';
       });
       svg.setAttribute('width', 20000); svg.setAttribute('height', 6000);
@@ -355,9 +378,11 @@
       edges.forEach(function(e){
         var a = pos[e.source], b = pos[e.target];
         if (!a || !b) return;
-        var x1 = a.x + CARD_W, y1 = a.y + CARD_H/2, x2 = b.x, y2 = b.y + CARD_H/2;
-        var mx = Math.max(40, (x2 - x1)/2);
-        paths += '<path d="M ' + x1 + ' ' + y1 + ' C ' + (x1+mx) + ' ' + y1 + ', ' + (x2-mx) + ' ' + y2 + ', ' + x2 + ' ' + y2 +
+        var fwd = b.x >= a.x;
+        var x1 = fwd ? a.x + CARD_W : a.x, y1 = a.y + CARD_H/2;
+        var x2 = fwd ? b.x : b.x + CARD_W, y2 = b.y + CARD_H/2;
+        var mx = Math.max(40, Math.abs(x2 - x1)/2);
+        paths += '<path d="M ' + x1 + ' ' + y1 + ' C ' + (x1 + (fwd ? mx : -mx)) + ' ' + y1 + ', ' + (x2 + (fwd ? -mx : mx)) + ' ' + y2 + ', ' + x2 + ' ' + y2 +
                  '" fill="none" stroke="' + edgeColor(e.etype) + '" stroke-width="1.4" opacity="0.75"/>';
       });
       svg.innerHTML = paths;
