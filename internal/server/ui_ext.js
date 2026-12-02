@@ -1,9 +1,14 @@
 // argus UI 扩展（服务端注入，勿手改——源码在 internal/server/ui_ext.go）。
-// 作用：在任务看板的「探索链路」tab 旁插入「探索图谱」按钮，点击跳转
-// /api/tasks/{id}/graph-view（ARTEX 风格探索图谱查看页）。
+// 作用：在任务看板的视图切换单选组（执行视图/探索链路）旁加入同级
+// 「探索图谱」视图项——点击在看板内容区内渲染 ARTEX 风格探索图谱
+// （ArgusGraphViewer.mount），与执行视图/探索链路同一呈现方式。
 (function () {
   if (window.__argusUiExt) return;
   window.__argusUiExt = true;
+
+  var graphOn = false;   // 探索图谱视图是否激活
+  var paneEl = null;     // 我们插入的图谱容器
+  var hiddenEls = [];    // 被我们隐藏的看板原生内容
 
   function authHeaders() {
     try {
@@ -12,15 +17,26 @@
     } catch (e) { return {}; }
   }
 
-  // 当前看板对应的任务 id：优先 URL 里的项目号 → 该项目最新任务；
-  // 无项目号则取全局最新任务。
+  function realRadios() {
+    return [...document.querySelectorAll('.el-radio-button')].filter(function (r) {
+      var inner = r.querySelector('.el-radio-button__inner');
+      if (!inner) return false;
+      var t = inner.textContent.trim();
+      return r.id !== 'argus-graph-radio' && (t === '执行视图' || t === '探索链路');
+    });
+  }
+
+  function exploreRadio() {
+    return realRadios().find(function (r) {
+      return (r.querySelector('.el-radio-button__inner') || {}).textContent?.trim?.() === '探索链路'
+        || (r.textContent || '').indexOf('探索链路') >= 0;
+    });
+  }
+
   function resolveTaskId() {
-    var m = location.pathname.match(/(\d+)(?:\/[^\/]*)?$/);
-    var pid = null;
-    var g = location.pathname.match(/\/graph\/(\d+)/);
-    if (g) pid = g[1];
     var q = new URLSearchParams(location.search);
-    if (q.get('project_id')) pid = q.get('project_id');
+    var m = location.pathname.match(/(?:task|graph)\/(\d+)/);
+    var pid = q.get('project_id') || (m ? m[1] : null);
     var url = '/api/tasks';
     if (pid) url += '?project_id=' + pid;
     return fetch(url, { headers: authHeaders() })
@@ -32,64 +48,103 @@
       .catch(function () { return null; });
   }
 
-  function insertButton(tabEl) {
-    if (document.getElementById('argus-graph-btn')) return;
-    // 独立元素（不克隆 tab）——克隆体会继承 Element Plus 的 tab 语义，
-    // 点击会被 SPA 当成 tab 切换截胡
-    var btn = document.createElement('span');
-    btn.id = 'argus-graph-btn';
-    btn.textContent = '探索图谱';
-    btn.style.cssText = 'display:inline-block;padding:0 20px;height:40px;line-height:40px;' +
-      'cursor:pointer;font-size:14px;color:#606266;user-select:none;';
-    btn.addEventListener('click', function (e) {
-      e.stopPropagation();
-      resolveTaskId().then(function (tid) {
-        if (!tid) return;
-        if (document.getElementById('argus-gv-overlay')) return;
-        // 看板内覆盖层：不跳独立页，关闭即回看板
-        var ov = document.createElement('div');
-        ov.id = 'argus-gv-overlay';
-        ov.style.cssText = 'position:fixed;inset:0;z-index:3000;background:#f6f7fb;display:flex;flex-direction:column;';
-        var head = document.createElement('div');
-        head.style.cssText = 'display:flex;align-items:center;gap:10px;padding:10px 16px;background:#fff;border-bottom:1px solid #e2e8f0;';
-        head.innerHTML = '<b style="font-size:15px">探索图谱 · 任务 ' + tid + '</b><span style="flex:1"></span>';
-        var close = document.createElement('button');
-        close.textContent = '✕ 返回看板';
-        close.style.cssText = 'border:1px solid #e2e8f0;background:#fff;border-radius:7px;padding:5px 12px;cursor:pointer;';
-        close.onclick = function () { ov.remove(); };
-        head.appendChild(close);
-        ov.appendChild(head);
-        var host = document.createElement('div');
-        host.style.cssText = 'flex:1;position:relative;overflow:hidden;';
-        ov.appendChild(host);
-        document.body.appendChild(ov);
-        ArgusGraphViewer.mount(host, String(tid), { noHeader: true });
-      });
-    });
-    if (tabEl.nextSibling) tabEl.parentNode.insertBefore(btn, tabEl.nextSibling);
-    else tabEl.parentNode.appendChild(btn);
+  function pageEl() {
+    var rg = document.querySelector('.el-radio-group');
+    return rg ? rg.closest('.page') : null;
+  }
+  function titleEl(page) {
+    return page ? page.querySelector('.page-title') : null;
   }
 
-  function findTabs() {
-    var out = [];
-    document.querySelectorAll('.el-tabs__item, [role="tab"]').forEach(function (el) {
-      if (el.textContent.trim() === '探索链路') out.push(el);
+  // 隐藏看板原生视图内容（保留 page-title 与我们的图谱容器）
+  function hideBoard(page) {
+    hiddenEls = [];
+    [...page.children].forEach(function (c) {
+      if (c === titleEl(page) || c === paneEl) return;
+      hiddenEls.push({ el: c, d: c.style.display || '' });
+      c.style.display = 'none';
     });
-    // 兜底：任意叶子元素文本精确等于「探索链路」
-    if (!out.length) {
-      document.querySelectorAll('div,span,button,a').forEach(function (el) {
-        if (!el.children.length && el.textContent.trim() === '探索链路') out.push(el);
+  }
+  function unhideBoard() {
+    hiddenEls.forEach(function (h) { h.el.style.display = h.d; });
+    hiddenEls = [];
+    if (paneEl && paneEl.parentNode) paneEl.remove();
+    paneEl = null;
+  }
+
+  function activate(page, taskId) {
+    graphOn = true;
+    // 单选组激活态转移
+    realRadios().forEach(function (r) { r.classList.remove('is-active'); });
+    var mine = document.getElementById('argus-graph-radio');
+    if (mine) mine.classList.add('is-active');
+    hideBoard(page);
+    paneEl = document.createElement('div');
+    // 显式高度（非 min-height）：百分比高度的解析要求父级有确定高度
+    paneEl.style.cssText = 'margin:8px 16px;height:calc(100vh - 190px);' +
+      'position:relative;overflow:hidden;border-radius:8px;background:#f6f7fb;';
+    page.appendChild(paneEl);
+    ArgusGraphViewer.mount(paneEl, String(taskId));
+  }
+
+  function deactivate() {
+    graphOn = false;
+    var mine = document.getElementById('argus-graph-radio');
+    if (mine) mine.classList.remove('is-active');
+    var er = exploreRadio();
+    if (er) er.classList.add('is-active');
+    unhideBoard();
+  }
+
+  function insertRadio() {
+    var er = exploreRadio();
+    if (!er) return;
+    if (document.getElementById('argus-graph-radio')) return;
+    var clone = er.cloneNode(true);
+    clone.id = 'argus-graph-radio';
+    clone.classList.remove('is-active');
+    var inner = clone.querySelector('.el-radio-button__inner');
+    if (inner) inner.textContent = '探索图谱';
+    // 去掉内部 radio input：避免与 Vue 单选状态互相干扰（点击只走我们的 handler）
+    clone.querySelectorAll('input').forEach(function (i) { i.remove(); });
+    if (er.nextSibling) er.parentNode.insertBefore(clone, er.nextSibling);
+    else er.parentNode.appendChild(clone);
+    clone.addEventListener('click', function (e) {
+      e.stopPropagation();
+      var page = pageEl();
+      if (!page) return;
+      if (graphOn) { deactivate(); return; }
+      resolveTaskId().then(function (tid) {
+        if (!tid) return;
+        activate(page, tid);
       });
-    }
-    return out;
+    });
   }
 
   function tick() {
-    findTabs().forEach(insertButton);
+    insertRadio();
+    if (!graphOn) return;
+    // 图谱视图激活期间：保证原生视图保持隐藏、激活态留在我们的项上
+    var page = pageEl();
+    if (page) {
+      [...page.children].forEach(function (c) {
+        if (c === titleEl(page) || c === paneEl) return;
+        if (c.style.display !== 'none') c.style.display = 'none';
+      });
+    }
+    realRadios().forEach(function (r) { r.classList.remove('is-active'); });
+    var mine = document.getElementById('argus-graph-radio');
+    if (mine) mine.classList.add('is-active');
   }
 
   var obs = new MutationObserver(function () { setTimeout(tick, 120); });
   obs.observe(document.documentElement, { childList: true, subtree: true });
+  // 点击真实单选项 = 用户想看执行视图/探索链路 → 退出图谱视图
+  document.addEventListener('click', function (e) {
+    if (!graphOn) return;
+    var t = e.target && e.target.closest ? e.target.closest('.el-radio-button') : null;
+    if (t && t.id !== 'argus-graph-radio') deactivate();
+  }, true);
   tick();
-  setInterval(tick, 2000); // SPA 重渲染兜底
+  setInterval(tick, 2000);
 })();

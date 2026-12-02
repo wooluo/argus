@@ -113,7 +113,7 @@
           });
           edges = (d.edges || []).map(function(e){ return Object.assign({}, e); });
           if (!nodes.length) { $('empty').style.display = 'grid'; return; }
-          layout(); render(); drawMini(); fit();
+          layout(); render(); drawMini(); focusStart();
         });
     }
 
@@ -232,6 +232,21 @@
       var b = bounds();
       scale = Math.max(0.05, Math.min(r.width/b.w, r.height/b.h, 1));
       tx = (r.width - b.w*scale)/2; ty = (r.height - b.h*scale)/2 + 40;
+      applyT(); drawMini();
+    }
+    // focusStart 初始视图：按高度适配（卡片可读），锚定最左列（起点/目标）——
+    // 用户横向滚动推进时间线；minimap 保留全貌。大图（数百节点）不再缩成
+    // 一条不可读的细线。
+    function focusStart(){
+      var r = wrap.getBoundingClientRect();
+      if (!r.width || !r.height) { requestAnimationFrame(focusStart); return; }
+      var b = bounds();
+      scale = Math.max(0.3, Math.min(r.height/b.h, 1));
+      tx = 16 - MARGIN*scale;
+      var startN = null;
+      nodes.forEach(function(n){ if (!startN || n._depth < startN._depth) startN = n; });
+      var sy = startN ? (pos[startN.id].y + CARD_H/2) : MARGIN;
+      ty = r.height/2 - sy*scale;
       applyT(); drawMini();
     }
     function drawMini(){
