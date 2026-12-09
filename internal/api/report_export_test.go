@@ -62,8 +62,8 @@ func TestExportSARIFAndJSON(t *testing.T) {
 			} `json:"tool"`
 			Properties map[string]any `json:"properties"`
 			Results    []struct {
-				RuleID  string `json:"ruleId"`
-				Level   string `json:"level"`
+				RuleID   string         `json:"ruleId"`
+				Level    string         `json:"level"`
 				Properti map[string]any `json:"properties"`
 			} `json:"results"`
 		} `json:"runs"`

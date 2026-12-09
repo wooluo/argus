@@ -30,10 +30,10 @@ func TestFindingFingerprintMerge(t *testing.T) {
 // TestFindingFingerprintAxes 缺轴返回空：无类别词、无路径（根路径/bare host）。
 func TestFindingFingerprintAxes(t *testing.T) {
 	cases := []Finding{
-		{Name: "Nuclei 告警 xyz-123", Target: "http://t.example.com/a.php"},   // 无类别词
-		{Name: "SQL 注入", Target: "http://t.example.com"},                   // 根路径
-		{Name: "SQL 注入", Target: "t.example.com"},                          // bare host
-		{Name: "SQL 注入", Target: ""},                                       // 空目标
+		{Name: "Nuclei 告警 xyz-123", Target: "http://t.example.com/a.php"}, // 无类别词
+		{Name: "SQL 注入", Target: "http://t.example.com"},                  // 根路径
+		{Name: "SQL 注入", Target: "t.example.com"},                         // bare host
+		{Name: "SQL 注入", Target: ""},                                      // 空目标
 	}
 	for i, f := range cases {
 		if fp := FindingFingerprint(f); fp != "" {

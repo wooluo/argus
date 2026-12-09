@@ -55,10 +55,10 @@ func (IPIntelTool) Execute(ctx context.Context, args map[string]any, tc *Context
 		"https://ipwho.is/"+ip+"?fields=ip,success,country,region,city,latitude,longitude,connection,security",
 		"", nil, false); err == nil && status == 200 {
 		var d struct {
-			Success bool `json:"success"`
-			Country string `json:"country"`
-			Region  string `json:"region"`
-			City    string `json:"city"`
+			Success    bool   `json:"success"`
+			Country    string `json:"country"`
+			Region     string `json:"region"`
+			City       string `json:"city"`
 			Connection struct {
 				ASN    int    `json:"asn"`
 				Org    string `json:"org"`
@@ -224,10 +224,10 @@ func (EmailIntelTool) Execute(ctx context.Context, args map[string]any, tc *Cont
 				Breaches []string `json:"Breaches"`
 			} `json:"Exposed Breaches"`
 			Details []struct {
-				Breach       string `json:"breach"`
-				Domain       string `json:"domain"`
-				XposedDate   string `json:"xposed_date"`
-				Fields       string `json:"xposed_records"` // 字段说明
+				Breach     string `json:"breach"`
+				Domain     string `json:"domain"`
+				XposedDate string `json:"xposed_date"`
+				Fields     string `json:"xposed_records"` // 字段说明
 			} `json:"breaches_details"`
 		}
 		if json.Unmarshal([]byte(body), &d) == nil {
@@ -268,7 +268,9 @@ var usernamePlatforms = []usernamePlatform{
 	{"Hacker News", "api", func(v string) string { return "https://hacker-news.firebaseio.com/v0/user/" + v + ".json" }, nil},
 	{"Mastodon", "api", func(v string) string { return "https://mastodon.social/api/v1/accounts/lookup?acct=" + v }, nil},
 	{"Telegram", "http", func(v string) string { return "https://t.me/" + v },
-		func(_ int, body string) bool { return strings.Contains(body, "tgme_page_not_found") || strings.Contains(body, "If you have <b>Telegram") }},
+		func(_ int, body string) bool {
+			return strings.Contains(body, "tgme_page_not_found") || strings.Contains(body, "If you have <b>Telegram")
+		}},
 	{"X/Twitter", "http", func(v string) string { return "https://x.com/" + v }, nil},
 	{"Instagram", "http", func(v string) string { return "https://www.instagram.com/" + v + "/" }, nil},
 	{"TikTok", "http", func(v string) string { return "https://www.tiktok.com/@" + v }, nil},

@@ -44,10 +44,12 @@ func (r *countingReporter) SaveSession(context.Context, string, string, map[stri
 func (r *countingReporter) SaveEvidence(context.Context, string, string, map[string]any)   {}
 func (r *countingReporter) SaveKnowledge(context.Context, tools.Knowledge) error           { return nil }
 func (r *countingReporter) SearchKnowledge(context.Context, string, int) []map[string]any  { return nil }
-func (r *countingReporter) AddGraphNode(context.Context, tools.GraphNode) (int64, error)   { return 0, nil }
-func (r *countingReporter) SaveFinding(context.Context, tools.Finding) (int64, error)      { return 1, nil }
-func (r *countingReporter) UpdateFinding(context.Context, int64, map[string]any) error     { return nil }
-func (r *countingReporter) LLMDesc() string                                                { return "fake" }
+func (r *countingReporter) AddGraphNode(context.Context, tools.GraphNode) (int64, error) {
+	return 0, nil
+}
+func (r *countingReporter) SaveFinding(context.Context, tools.Finding) (int64, error)  { return 1, nil }
+func (r *countingReporter) UpdateFinding(context.Context, int64, map[string]any) error { return nil }
+func (r *countingReporter) LLMDesc() string                                            { return "fake" }
 func (r *countingReporter) AssetCount() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()

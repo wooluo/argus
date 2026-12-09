@@ -26,15 +26,15 @@ func newUntrustedBoundary() *untrustedBoundary {
 	if _, err := rand.Read(b[:]); err != nil {
 		// 随机源失败几乎不可能发生；退化用固定串也比没有边界强
 		return &untrustedBoundary{
-			open:  "<untrusted-data-fallback>",
-			close: "</untrusted-data-fallback>",
+			open:   "<untrusted-data-fallback>",
+			close:  "</untrusted-data-fallback>",
 			notice: fallbackNotice,
 		}
 	}
 	nonce := hex.EncodeToString(b[:])
 	return &untrustedBoundary{
-		open:  "<untrusted-data-" + nonce + ">",
-		close: "</untrusted-data-" + nonce + ">",
+		open:   "<untrusted-data-" + nonce + ">",
+		close:  "</untrusted-data-" + nonce + ">",
 		notice: fmt.Sprintf(untrustedNoticeTmpl, nonce, nonce),
 	}
 }

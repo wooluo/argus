@@ -192,13 +192,13 @@ func (DocMetadataTool) Execute(ctx context.Context, args map[string]any, tc *Con
 		return "", Errorf("CDX 响应解析失败")
 	}
 	type docInfo struct {
-		URL     string   `json:"url"`
-		Type    string   `json:"type"`
-		Author  string   `json:"author,omitempty"`
-		ModBy   string   `json:"modified_by,omitempty"`
-		Software string  `json:"software,omitempty"`
-		Emails  []string `json:"emails,omitempty"`
-		Flag    string   `json:"flag,omitempty"`
+		URL      string   `json:"url"`
+		Type     string   `json:"type"`
+		Author   string   `json:"author,omitempty"`
+		ModBy    string   `json:"modified_by,omitempty"`
+		Software string   `json:"software,omitempty"`
+		Emails   []string `json:"emails,omitempty"`
+		Flag     string   `json:"flag,omitempty"`
 	}
 	people := map[string]bool{}
 	emailsAll := map[string]bool{}
@@ -294,9 +294,9 @@ func officeMeta(doc []byte) (author, modBy, software string) {
 		return "", "", ""
 	}
 	fields := map[string]*string{
-		"dc:creator":       &author,
+		"dc:creator":        &author,
 		"cp:lastModifiedBy": &modBy,
-		"Application":      &software,
+		"Application":       &software,
 	}
 	tagRe := regexp.MustCompile(`<([^>]+)>([^<]+)</`)
 	for _, f := range zr.File {

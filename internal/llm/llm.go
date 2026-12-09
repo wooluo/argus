@@ -107,7 +107,7 @@ func (c *Client) WireFailoverLog(fn func(msg string)) {
 }
 
 // failoverProvider 接入点链：冷却跳过 + Advance 轮换。状态存活于本 Client
-//（即本段任务运行）；server 重启即重置，够用。
+// （即本段任务运行）；server 重启即重置，够用。
 type failoverProvider struct {
 	mu      sync.Mutex
 	entries []Config
@@ -125,7 +125,7 @@ func newFailoverProvider(chain []Config, onFailover func(string)) *failoverProvi
 }
 
 // pick 当前应使用的接入点下标：跳过冷却中的；全冷却时取剩余冷却最短的
-//（都刚失败过，总得有人接）。
+// （都刚失败过，总得有人接）。
 func (f *failoverProvider) pick() int {
 	now := time.Now()
 	best, bestLeft := -1, time.Duration(0)
