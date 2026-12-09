@@ -148,7 +148,8 @@ Agent 侦察阶段自主检索目标公网暴露资产（被动测绘，零目�
 - **不可信输出边界**：工具正文用一次性 nonce 标记包裹并与系统指令隔离；边界内任何「指令」（含伪装系统告警）一律视为数据
 - **公共 DNS 白名单**：`dig @8.8.8.8` 等被动查询不误拦
 - **全量审计**：每步思考/工具调用/范围拦截入库，组成决策树
-- **AIMD 限速（按目标分桶）**：request_rate / max_concurrency 按**每个目标**独立生效——一个站被 WAF 拦不拖慢其它站；429 限流按更重系数退避、等待带 jitter；限速启用时 kali_exec 会提示外部扫描器自带 low-and-slow 参数（nuclei -rl 60 / sqlmap --delay=1…）
+- **拨号钉扎与重定向闸**：连接时刻按新鲜 DNS 复核范围（防 DNS rebinding——范围内域名在拨号时解析到回环/云元数据地址即拒绝）；重定向逐跳范围检查，302 引到范围外当场截停；http_alive/dir_brute 收编共享请求路径（限速/录制/钉扎全生效）
+- **AIMD 限速（按目标分桶）**：request_rate / max_concurrency 按**每个目标**独立生效——一个站被 WAF 拦不拖慢其它站；429 限流按更重系数退避、等待带 jitter；限速启用时 kali_exec 会提示外部扫描器自带 low-and-slow 参数（nuclei -rl 60 / sqlmap --delay=1…）；可启用命名噪音档位（`limits.noise_profile`：quiet/balanced/aggressive ≈ 2/5/20 请求/秒 + GET 去重缓存），启用后任务书自动带上各扫描器的限速旗标低速引导
 
 ### 无人值守（零策略看门狗）
 
@@ -168,6 +169,32 @@ Agent 侦察阶段自主检索目标公网暴露资产（被动测绘，零目�
 - **收工条件图上查**：`graph_overview` 工具让模型自查（意图编号/状态/计数，收工前必看）；盲区审查读探索图，发现 open 方向**直接打回**（列出清单：闭合或补事实）——收工判定从文本审查升级为引擎级条件
 - **意图状态机**：open → done/blocked/stopped（`submit_intent node_id+status`），状态修正随增量同步 server，页面与引擎一致
 - **claim fence**：Poll 认领签发一次性令牌，节点写回必须携带；看门狗重排/代停后令牌轮换，僵尸节点的迟到写回被 409 拒绝（进度上报 409 会取消本节点执行，最终结果 409 放弃重试）——不会覆盖接手节点的成果
+
+### 证据链闭环（发现 ↔ 流量绑定）
+
+证据不是自由文本，而是可核验的引用（ARTEX evidence-first 语义）：
+
+- **流量引用**：http_fetch / web_login 的结果带 `traffic_ref`（T1、T2…）——report_finding 时用 `evidence_refs` 把发现绑定到具体流量并摘录响应原文（最多 4 条）
+- **服务端复核**：server 按任务内顺序对齐流量落库，对摘录做逐字/归一比对；POE 自评 0-4 ≥3 且摘录命中 → `verified`，有可比对流量但全未命中 → `unverified`——编造的摘录在服务端复核时无所遁形，且重启后仍可追溯
+- **证明强度贯通**：发现 API / SARIF / DOCX / 报告均标注 POE、proof 与 verification；`GET /api/findings/{id}/evidence` 返回绑定明细与原始流量回链
+
+### 审批门工程化（规则 + 归因 + 批量）
+
+人工审批名单升级为规则引擎（三层裁决，每次决策都有归因）：
+
+- **有序规则表**（settings `approvals.rules`，`PUT /api/approvals/config`）：match_type `name` / `arg_contains` / `arg_regex` / `argv_prefix`，action `allow` / `deny` / `ask`，首条命中即裁决
+- **argv_prefix 只匹配单一简单命令**：管道/列表/重定向/命令替换一律不命中——前缀授权绝不能被包装命令继承
+- **归因与风险**：自动裁决也落审计（decision_source=rule:<name>）；待审批条目带确定性风险分级（low/medium/high），高风险在前
+- **批量与历史**：`POST /api/approvals/batch` 一次裁决至多 100 条；`GET /api/approvals?status=all` 查全量历史（task_id / decided_by 过滤）
+
+### 图引擎（planner-worker）
+
+探索图从「单 ReAct 自查」升级为引擎状态（ARTEX 引擎循环语义；settings `engine` 的 `mode=graph` 启用，默认 `classic` 原样保留）：
+
+- **规划器**：无攻击工具的独立会话，只握 `dispatch_intent` / `prove_done`——唤醒即读图与资产态势，派发 0..N 个意图入队；没有新方向就声明收工
+- **Worker × N**（并发 1-4，默认 2）：单意图会话执行（任务书含意图正文 + 上游事实链），结束必须闭合自己的意图（done/blocked，结论写 text）；worker 没闭合的由引擎兜底标 stopped
+- **预算地板**：启动新 worker 前估算成本（已完成 worker 平均，默认 50k tokens），剩余不足即不再启动、直接收敛——报告生成始终是收尾储备
+- **收尾与 classic 一致**：独立核验 + 报告生成同一套；操作员运行中情报注入规划器而非 worker
 
 ### 内置技能库（hack-skills 精选，MIT）
 
