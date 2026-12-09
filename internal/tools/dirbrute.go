@@ -3,11 +3,8 @@ package tools
 import (
 	"context"
 	"fmt"
-	"io"
-	"net/http"
 	"strings"
 	"sync"
-	"time"
 )
 
 // ===== dir_brute（对应 builtin/dir_brute.py：字典并发探测） =====
@@ -42,14 +39,7 @@ func (DirBruteTool) Execute(ctx context.Context, args map[string]any, tc *Contex
 			words = words[:50]
 		}
 	}
-	cl := &http.Client{
-		Timeout:   10 * time.Second,
-		Transport: ProxyTransport(TargetProxy()), // 测试流量代理（WAF 规避，显式即全量）
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse // 不跟随
-		},
-	}
-	pacer := NewPacer() // AIMD：拦截响应自动退避
+	pacer := NewPacer() // AIMD：拦截响应自动退避（Limits 未配置时兜底；配置后与 Throttle 叠加无害）
 	var mu sync.Mutex
 	type hit struct {
 		URL    string `json:"url"`
@@ -70,26 +60,21 @@ func (DirBruteTool) Execute(ctx context.Context, args map[string]any, tc *Contex
 			}
 			defer func() { <-sem }()
 			target := base + "/" + strings.TrimLeft(word, "/")
-			req, err := http.NewRequestWithContext(ctx, "GET", target, nil)
-			if err != nil {
-				return
-			}
-			req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; Argus/0.1)")
+			// 走共享请求路径（doRequest）：限速/拨号钉扎/重定向范围闸全部生效；
+			// follow=false 返回重定向响应本身（301/302 是本工具关心的命中状态）
 			pacer.Wait()
-			resp, err := cl.Do(req)
+			status, b, _, _, _, err := tc.doRequest(ctx, "GET", target, "", nil, false, 1<<20)
 			if err != nil {
 				return
 			}
-			pacer.Feedback(resp.StatusCode)
-			b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-			_ = resp.Body.Close()
-			if interestingStatuses[resp.StatusCode] {
+			pacer.Feedback(status)
+			if interestingStatuses[status] {
 				length := len(b)
 				mu.Lock()
-				hits = append(hits, hit{target, resp.StatusCode, length})
+				hits = append(hits, hit{target, status, length})
 				mu.Unlock()
 				tc.Reporter.SaveAsset(ctx, "url", target, map[string]any{
-					"status": resp.StatusCode, "length": length, "type": "dir-brute",
+					"status": status, "length": length, "type": "dir-brute",
 				})
 			}
 		}(w)

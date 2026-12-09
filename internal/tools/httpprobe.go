@@ -2,15 +2,11 @@ package tools
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
-	"io"
-	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
 	"sync"
-	"time"
 )
 
 // ===== http_alive（对应 builtin/http_probe.py：自研 HTTP 存活探测） =====
@@ -73,16 +69,6 @@ func (HttpProbeTool) Execute(ctx context.Context, args map[string]any, tc *Conte
 	var alive []map[string]any
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 64)
-	cl := &http.Client{
-		Timeout:   12 * time.Second,
-		Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}},
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return http.ErrUseLastResponse
-			}
-			return nil
-		},
-	}
 	for _, t := range cleaned {
 		wg.Add(1)
 		go func(target string) {
@@ -97,18 +83,12 @@ func (HttpProbeTool) Execute(ctx context.Context, args map[string]any, tc *Conte
 			if !strings.HasPrefix(u, "http") {
 				u = "http://" + u
 			}
-			req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
+			// 走共享请求路径（doRequest）：限速/拨号钉扎/重定向范围闸/拦截识别
+			// 全部生效，不再自建 http.Client；探测只要标题与技术栈线索，20KB 足够
+			status, text, finalURL, _, hdr, err := tc.doRequest(ctx, "GET", u, "", nil, true, 20000)
 			if err != nil {
 				return
 			}
-			req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; Argus/0.1)")
-			resp, err := cl.Do(req)
-			if err != nil {
-				return
-			}
-			defer resp.Body.Close()
-			b, _ := io.ReadAll(io.LimitReader(resp.Body, 20000))
-			text := string(b)
 			title := ""
 			if m := titleRe.FindStringSubmatch(text); m != nil {
 				title = strings.TrimSpace(m[1])
@@ -116,7 +96,7 @@ func (HttpProbeTool) Execute(ctx context.Context, args map[string]any, tc *Conte
 					title = title[:120]
 				}
 			}
-			server := resp.Header.Get("Server")
+			server := hdr.Get("Server")
 			head := strings.ToLower(server + " " + text[:min(4000, len(text))])
 			var techs []string
 			for _, h := range techHints {
@@ -125,7 +105,7 @@ func (HttpProbeTool) Execute(ctx context.Context, args map[string]any, tc *Conte
 				}
 			}
 			item := map[string]any{
-				"url": resp.Request.URL.String(), "status_code": resp.StatusCode,
+				"url": finalURL, "status_code": status,
 				"title": title, "webserver": server, "tech": strings.Join(techs, ","),
 			}
 			mu.Lock()
@@ -141,7 +121,7 @@ func (HttpProbeTool) Execute(ctx context.Context, args map[string]any, tc *Conte
 			}
 			if host != "" {
 				tc.Reporter.SaveAsset(ctx, "domain", host, map[string]any{
-					"title": title, "status_code": resp.StatusCode, "webserver": server,
+					"title": title, "status_code": status, "webserver": server,
 				})
 			}
 			if server != "" && len(server) <= 60 {

@@ -74,8 +74,8 @@ type Knowledge struct {
 // Assets 是关联资产的 URL/主机串（server 解析成资产 id 锚定，找不到留原文）。
 // server 按上报顺序持久化，本地编号与数组序一致。
 type GraphNode struct {
-	Kind    string   `json:"kind"`    // intent/fact/finding/hint
-	Text    string   `json:"text"`    // 节点正文（一句话事实/意图）
+	Kind    string   `json:"kind"`            // intent/fact/finding/hint
+	Text    string   `json:"text"`            // 节点正文（一句话事实/意图）
 	State   string   `json:"state,omitempty"` // open/done/blocked/stopped
 	Assets  []string `json:"assets,omitempty"`
 	Parents []int64  `json:"parents,omitempty"` // 1 起的本地节点编号
@@ -157,8 +157,8 @@ type Context struct {
 
 	// respRing 最近 HTTP 响应环形缓冲（DoRequest 写入，VerifyEvidence 读）：
 	// 逐字证据校验的数据源，见 finding_fp.go。
-	respMu    sync.Mutex
-	respRing  []respRecord
+	respMu   sync.Mutex
+	respRing []respRecord
 }
 
 // Tool 内置工具接口。
@@ -178,13 +178,21 @@ var registry = map[string]Tool{}
 // Register 注册工具（重名后者覆盖，便于测试替换）。
 func Register(t Tool) { registry[t.Name()] = t }
 
-// DoRequest 经限速层发 HTTP 请求。follow=true 跟随重定向（最多 10 跳）并捕获
-// Set-Cookie 写回会话；follow=false 只请求给定 URL。返回 (状态码, 响应体, 最终URL,
-// 拦截信息, 错误)。
+// DoRequest 经限速层发 HTTP 请求。follow=true 跟随重定向（最多 10 跳，逐跳
+// 范围复核）并捕获 Set-Cookie 写回会话；follow=false 只请求给定 URL（返回
+// 重定向响应本身，不跟随）。返回 (状态码, 响应体, 最终URL, 拦截信息, 错误)。
 //
-// 所有自研 HTTP 工具都应走这个方法，不要自己建 http.Client——否则限速和拦截
-// 识别都不生效，被目标封了模型也不知道。
+// 所有自研 HTTP 工具都应走这个方法，不要自己建 http.Client——否则限速、拨号
+// 钉扎、重定向闸和拦截识别都不生效，被目标封了模型也不知道。
 func (tc *Context) DoRequest(ctx context.Context, method, rawURL, body string, headers map[string]string, follow bool) (int, string, string, *BlockInfo, error) {
+	status, bodyStr, finalURL, block, _, err := tc.doRequest(ctx, method, rawURL, body, headers, follow, 4<<20)
+	return status, bodyStr, finalURL, block, err
+}
+
+// doRequest DoRequest 的内部形态：多一个响应体读取上限（批量探测类工具
+// http_alive/dir_brute 只要标题/长度，20KB/1MB 足够，不必拉满 4MB）与响应头
+// （存活探测要读 Server 头）。
+func (tc *Context) doRequest(ctx context.Context, method, rawURL, body string, headers map[string]string, follow bool, readLimit int64) (int, string, string, *BlockInfo, http.Header, error) {
 	// 限速按目标 host 分桶：先解析 host（解析失败按 default 桶兜底）
 	throttleHost := ""
 	if u, perr := url.Parse(rawURL); perr == nil {
@@ -196,30 +204,43 @@ func (tc *Context) DoRequest(ctx context.Context, method, rawURL, body string, h
 		}
 		release, err := tc.throttle.Acquire(ctx, throttleHost)
 		if err != nil {
-			return 0, "", "", nil, err
+			return 0, "", "", nil, nil, err
 		}
 		defer release()
 	}
 
-	cl := &http.Client{
-		Timeout: 30 * time.Second,
-		Transport: &http.Transport{
-			Proxy:           proxyFunc(TargetProxy()),
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-		},
+	transport := &http.Transport{
+		Proxy:           proxyFunc(TargetProxy()),
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 	}
-	var finalURL string
-	if follow {
-		cl.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return http.ErrUseLastResponse
-			}
-			return nil
+	// 拨号时刻范围钉扎（防 DNS rebinding）：显式测试流量代理时拨号对象是代理
+	// 主机，跳过（netpolicy.go 的主动决策）
+	if TargetProxy() == "" {
+		if dial := tc.pinnedDialer(); dial != nil {
+			transport.DialContext = dial
 		}
+	}
+	cl := &http.Client{Timeout: 30 * time.Second, Transport: transport}
+	// 重定向闸：follow=false 必须显式不跟随——留空 CheckRedirect 会落进 Go
+	// 默认策略（跟随 10 跳），语义反了；follow=true 逐跳 EnsureURL，302 把
+	// 请求引到范围外目标时当场截停
+	cl.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if !follow {
+			return http.ErrUseLastResponse
+		}
+		if len(via) >= 10 {
+			return http.ErrUseLastResponse
+		}
+		if tc.Scope != nil {
+			if err := tc.Scope.EnsureURL(req.URL.String()); err != nil {
+				return fmt.Errorf("重定向越界: %w", err)
+			}
+		}
+		return nil
 	}
 	req, err := http.NewRequestWithContext(ctx, method, rawURL, strings.NewReader(body))
 	if err != nil {
-		return 0, "", "", nil, err
+		return 0, "", "", nil, nil, err
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; Argus/0.1)")
 	for k, v := range headers {
@@ -227,16 +248,15 @@ func (tc *Context) DoRequest(ctx context.Context, method, rawURL, body string, h
 	}
 	resp, err := cl.Do(req)
 	if err != nil {
-		return 0, "", "", nil, err
+		return 0, "", "", nil, nil, err
 	}
 	defer resp.Body.Close()
 	status := resp.StatusCode
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, readLimit))
 	respBody := string(b)
+	finalURL := rawURL
 	if follow && resp.Request != nil {
 		finalURL = resp.Request.URL.String()
-	} else {
-		finalURL = rawURL
 	}
 	// 响应压入环形缓冲：report_finding 的逐字证据校验以此为准（finding_fp.go）
 	tc.recordResponse(method, finalURL, status, respBody)
@@ -254,7 +274,7 @@ func (tc *Context) DoRequest(ctx context.Context, method, rawURL, body string, h
 	} else if tc.throttle != nil {
 		tc.throttle.okRequest(throttleHost)
 	}
-	return status, respBody, finalURL, block, nil
+	return status, respBody, finalURL, block, resp.Header, nil
 }
 
 // All 全量工具（自主模式全量放开，与原版一致）。

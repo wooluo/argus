@@ -138,6 +138,22 @@ func (g *Guard) CheckURL(rawURL string) bool {
 	return g.CheckHost(parsed.Hostname())
 }
 
+// CheckAddr 判定 IP 地址（字面量或域名解析结果）是否落在 IP/CIDR 规则内——
+// 拨号时刻范围复核（防 DNS rebinding）的 IP 轴。域名授权不在此判定：域名在
+// 范围内即操作者授权了名字本身，其解析地址视为已授权；IP/CIDR 范围则要求
+// 实际拨到的地址本身落网。allow_hosts 证明回调同理按名字授权。
+func (g *Guard) CheckAddr(addr netip.Addr) bool {
+	if _, ok := g.ips[addr.String()]; ok {
+		return true
+	}
+	for _, n := range g.nets {
+		if n.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
 // EnsureHost host 不在范围内时返回 *Violation。
 func (g *Guard) EnsureHost(host string) error {
 	if !g.CheckHost(host) {
