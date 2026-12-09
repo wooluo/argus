@@ -43,7 +43,7 @@
     '.argusgv-chip .ic{width:10px;height:10px;border-radius:3px}',
     '.argusgv-zoom{position:absolute;left:16px;bottom:16px;display:flex;flex-direction:column;gap:4px;z-index:5}',
     '.argusgv-zoom button{width:30px;height:30px;border:1px solid #e2e8f0;background:#fff;border-radius:7px;font-size:15px;cursor:pointer;color:#64748b}',
-    '.argusgv-mini{position:absolute;right:16px;bottom:16px;width:200px;height:124px;background:#fff;border:1px solid #e2e8f0;border-radius:10px;box-shadow:0 1px 4px rgba(15,23,42,.08);z-index:5}',
+    '.argusgv-mini{position:absolute;right:16px;bottom:16px;width:200px;height:124px;background:#fff;border:1px solid #e2e8f0;border-radius:10px;box-shadow:0 1px 4px rgba(15,23,42,.08);z-index:5;cursor:crosshair}',
     '.argusgv-panel{position:absolute;right:0;top:0;bottom:0;width:340px;background:#fff;border-left:1px solid #e2e8f0;padding:16px;overflow:auto;transform:translateX(100%);transition:transform .2s;z-index:8}',
     '.argusgv-panel.show{transform:none}',
     '.argusgv-panel h2{font-size:14px;margin-bottom:8px}',
@@ -140,6 +140,7 @@
     // 无父节点（根）排最前。
     var BAND_COLS = 20, BAND_GAP = 150;
     function layout(){
+      pos = {}; // 重载后清掉上一轮的残留节点（drawMini 遍历 pos，旧 id 会画出幻影色块）
       var depth = {}, parents = {};
       nodes.forEach(function(n){ depth[n.id] = 0; parents[n.id] = []; });
       edges.forEach(function(e){
@@ -258,6 +259,7 @@
         var on = vis[e.source] && vis[e.target];
         p.style.display = on ? '' : 'none';
       });
+      drawMini(); // 过滤改变缩略图上应显示的节点
     }
 
     function show(id, el){
@@ -288,27 +290,81 @@
       wrap.style.transform = 'translate(' + tx + 'px,' + ty + 'px) scale(' + scale + ')';
       wrap.classList.toggle('argusgv-overview', scale < 0.4);
     }
+    // viewportSize 用 clientWidth/clientHeight（布局尺寸，不受 transform
+    // 影响）——getBoundingClientRect 返回的是缩放后的可视矩形，用户缩放
+    // 过再点适配会按错误尺寸计算。
+    function viewportSize(){
+      var w = wrap.clientWidth, h = wrap.clientHeight;
+      if (!w || !h) { // 隐藏面板（display:none）下布局尺寸为 0
+        var r = container.getBoundingClientRect();
+        w = r.width; h = Math.max(0, r.height - 49);
+      }
+      return { w: w, h: h };
+    }
     function fit(){
-      var r = wrap.getBoundingClientRect();
-      if (!r.width || !r.height) { requestAnimationFrame(fit); return; }
+      var r = viewportSize();
+      if (!r.w || !r.h) { requestAnimationFrame(fit); return; }
       var b = bounds();
-      scale = Math.max(0.05, Math.min(r.width/b.w, r.height/b.h, 1));
-      tx = (r.width - b.w*scale)/2; ty = (r.height - b.h*scale)/2 + 40;
+      scale = Math.max(0.05, Math.min(r.w/b.w, r.h/b.h, 1));
+      tx = (r.w - b.w*scale)/2; ty = (r.h - b.h*scale)/2 + 40;
       applyT(); drawMini();
     }
     // focusStart 废弃：初始只锚定起点列，用户「链路内容看不全」。
     // 初始视图 = 全图总览（fit）：整条链路一览无余（ARTEX 式），细节
     // 用滚轮/拖拽推进。数百节点时 fit 会小，但结构形状与配色仍可辨。
+    var MINI_PAD = 8; // 200x124 面板内的绘图边距（绘图区 184x108）
+    function miniK(b){ return Math.min((200 - 2*MINI_PAD)/b.w, (124 - 2*MINI_PAD)/b.h); }
+    // drawMini 缩略图 = 全图缩影 + 当前视口框：
+    //   - 节点按类型着色（隐藏的类型不画，与主图过滤一致）
+    //   - 视口框（当前可视区域在缩影上的投影，蓝框）——缩放/平移后能看出
+    //     自己在看图的哪一块；没有它缩略图只是装饰
+    //   - 视图每次变化（缩放/平移/过滤/拖节点）都要重画，否则内容过期
     function drawMini(){
-      var b = bounds(), k = Math.min(184/b.w, 108/b.h);
-      mctx.clearRect(0,0,200,124);
+      var b = bounds(), k = miniK(b);
+      var byId = {};
+      nodes.forEach(function(n){ byId[n.id] = n; });
+      mctx.clearRect(0, 0, 200, 124);
       Object.keys(pos).forEach(function(id){
-        var p = pos[id], n = null;
-        nodes.forEach(function(x){ if (x.id === id) n = x; });
-        mctx.fillStyle = KIND_COLOR[n ? n.kind : 'fact'] || '#64748b';
-        mctx.fillRect(8 + p.x*k, 8 + p.y*k, Math.max(2, CARD_W*k), Math.max(2, CARD_H*k));
+        var n = byId[id];
+        var kind = n ? n.kind : 'fact';
+        if (kindOff[kind]) return;
+        var p = pos[id];
+        mctx.fillStyle = KIND_COLOR[kind] || '#64748b';
+        mctx.fillRect(MINI_PAD + p.x*k, MINI_PAD + p.y*k, Math.max(2, CARD_W*k), Math.max(2, CARD_H*k));
       });
+      // 视口框：屏幕点 s = 图点 × scale + t（transform-origin 0 0）→
+      // 可视区在图坐标 = [(-t)/scale, (-t + viewport)/scale]
+      var vp = viewportSize();
+      if (!vp.w || !vp.h) return;
+      var gx = -tx/scale, gy = -ty/scale, gw = vp.w/scale, gh = vp.h/scale;
+      mctx.fillStyle = 'rgba(79,70,229,.08)';
+      mctx.fillRect(MINI_PAD + gx*k, MINI_PAD + gy*k, gw*k, gh*k);
+      mctx.strokeStyle = '#4f46e5';
+      mctx.lineWidth = 1.5;
+      mctx.strokeRect(MINI_PAD + gx*k, MINI_PAD + gy*k, gw*k, gh*k);
     }
+    // 缩略图导航：点击/拖拽把视口中心移到对应图位置（缩略图的核心功能——
+    // 大图上跳来跳去比拖画布快得多）
+    mini.addEventListener('mousedown', function(e){
+      if (e.button !== 0) return;
+      e.stopPropagation(); // 容器的画布平移不接管（其选择器也排除了 mini，双保险）
+      var b = bounds(), k = miniK(b);
+      function center(ev){
+        var r = mini.getBoundingClientRect();
+        var gxp = (ev.clientX - r.left - MINI_PAD)/k, gyp = (ev.clientY - r.top - MINI_PAD)/k;
+        var vp = viewportSize();
+        tx = vp.w/2 - gxp*scale; ty = vp.h/2 - gyp*scale;
+        applyT(); drawMini();
+      }
+      center(e);
+      var mv = function(ev){ ev.preventDefault(); center(ev); };
+      var up = function(){
+        window.removeEventListener('mousemove', mv);
+        window.removeEventListener('mouseup', up);
+      };
+      window.addEventListener('mousemove', mv);
+      window.addEventListener('mouseup', up);
+    });
 
     // chips（点击切换类型显隐）
     var chipsEl = container.querySelector('[data-ref="chips"]');
@@ -334,7 +390,7 @@
       var mx2 = e.clientX - rect.left, my2 = e.clientY - rect.top;
       tx = mx2 - (mx2 - tx) * dz; ty = my2 - (my2 - ty) * dz;
       scale = Math.min(2.5, Math.max(0.08, scale * dz));
-      applyT();
+      applyT(); drawMini(); // 缩放改变视口范围，缩略图的视口框要跟着重画
     }, { passive:false });
     // 拖拽状态机：空白处按下 = 平移画布；卡片上按下 = 拖动该节点。
     // 移动超过 4px 才算拖动（否则视为点击——点击卡片仍会打开详情）。
@@ -405,8 +461,8 @@
       });
       svg.innerHTML = paths;
     }
-    container.querySelector('[data-ref="zin"]').onclick = function(){ scale = Math.min(2.5, scale*1.2); applyT(); };
-    container.querySelector('[data-ref="zout"]').onclick = function(){ scale = Math.max(0.08, scale/1.2); applyT(); };
+    container.querySelector('[data-ref="zin"]').onclick = function(){ scale = Math.min(2.5, scale*1.2); applyT(); drawMini(); };
+    container.querySelector('[data-ref="zout"]').onclick = function(){ scale = Math.max(0.08, scale/1.2); applyT(); drawMini(); };
     container.querySelector('[data-ref="zfit"]').onclick = fit;
     container.querySelector('[data-ref="px"]').onclick = function(){ panel.classList.remove('show'); };
 
