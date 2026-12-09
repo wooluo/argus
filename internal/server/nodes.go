@@ -318,6 +318,18 @@ func (n *NodeAPI) Poll(w http.ResponseWriter, r *http.Request) {
 	_ = json.Unmarshal([]byte(store.GetSetting(n.DB, "approvals_require")), &approvalsRequire)
 	var approvalRules []tools.ApprovalRule
 	_ = json.Unmarshal([]byte(store.GetSetting(n.DB, "approvals_rules")), &approvalRules)
+	// 图引擎设置：settings engine {mode: classic|graph, workers: 1-4}
+	var engineCfg struct {
+		Mode    string `json:"mode"`
+		Workers int    `json:"workers"`
+	}
+	_ = json.Unmarshal([]byte(store.GetSetting(n.DB, "engine")), &engineCfg)
+	if engineCfg.Mode != "graph" {
+		engineCfg.Mode = "classic"
+	}
+	if engineCfg.Workers < 1 || engineCfg.Workers > 4 {
+		engineCfg.Workers = 2
+	}
 	if approvalsRequire == nil {
 		approvalsRequire = []string{}
 	}
@@ -400,7 +412,8 @@ func (n *NodeAPI) Poll(w http.ResponseWriter, r *http.Request) {
 	jout(w, 200, map[string]any{"task": t, "project": p, "llm": json.RawMessage(llmCfg),
 		"knowledge": knowledgeBlock, "approvals_require": approvalsRequire,
 		"approval_rules": approvalRules,
-		"intel":          intel, "skills": skillsBlock, "mcp": mcpServers,
+		"engine_mode":    engineCfg.Mode, "engine_workers": engineCfg.Workers,
+		"intel": intel, "skills": skillsBlock, "mcp": mcpServers,
 		"agent":            map[string]any{"prompt": agentPrompt, "max_steps": agentMaxSteps},
 		"fofa":             map[string]any{"email": fofaEmail, "key": fofaKey},
 		"github_token":     store.GetSetting(n.DB, "github_token"),

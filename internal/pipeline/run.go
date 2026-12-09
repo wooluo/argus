@@ -124,9 +124,12 @@ func Run(ctx context.Context, b Brief, onFlush func(Result) error) *Result {
 
 	// 时间预算：server 按单任务最长运行时间下发；到点由看门狗代停
 	tb := b.timeBudget(time.Now())
-	if b.Mode == "autonomous" {
+	switch {
+	case b.Mode == "autonomous" && b.EngineMode == "graph":
+		runGraphEngine(ctx, b, tc, rep, res, rc, tb) // 图引擎：planner 派发 + worker 认领
+	case b.Mode == "autonomous":
 		runAutonomous(ctx, b, tc, rep, res, rc, tb)
-	} else {
+	default:
 		runStaged(ctx, b, tc, rep, res, rc, tb)
 	}
 	// 停上报协程（收尾时再送一次剩余增量），以已确认游标定格最终结果的增量范围

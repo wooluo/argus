@@ -110,6 +110,17 @@ func simChat(messages []Message, specs []ToolSpec) *ChatResp {
 	if len(specs) == 0 {
 		return simResp(3, simReport)
 	}
+	// 图引擎规划器会话（只有 dispatch_intent / prove_done 两个工具）：
+	// 首唤醒派发一个意图，之后声明收工
+	if hasSpec(specs, "dispatch_intent") && hasSpec(specs, "prove_done") {
+		if toolResults == 0 {
+			return simResp(1, "演练模式规划器：派发一个演练意图（sim）。",
+				simToolCall("sim-plan-1", "dispatch_intent",
+					`{"text":"[sim] 演练：验证图引擎派发→认领→闭合链路","assets":[]}`))
+		}
+		return simResp(toolResults+1, "演练模式规划器：演练意图已闭合，声明收工（sim）。",
+			simToolCall("sim-plan-done", "prove_done", `{}`))
+	}
 	// 轮次推进按「工具结果总数」计（一轮可能发多个调用，不能按 1 次/轮假设）：
 	// 起手（意图+知识检索）→ 发现入库 → 事实写回 → 闭合意图 → 交报告。
 	// 每一步的工具调用都要在 specs 里真实存在（受限工具集自动降级）。

@@ -87,3 +87,19 @@ func TestSimChat(t *testing.T) {
 		t.Fatalf("无工具会话应直接返回文本")
 	}
 }
+
+// TestSimPlannerSession 图引擎规划器会话：首唤醒派发意图、次轮 prove_done
+// （按 specs 里的 dispatch_intent/prove_done 判别角色）。
+func TestSimPlannerSession(t *testing.T) {
+	specs := testSpecs("dispatch_intent", "prove_done")
+	r1 := simChat(nil, specs)
+	if len(r1.Choices) == 0 || len(r1.Choices[0].Message.ToolCalls) != 1 ||
+		r1.Choices[0].Message.ToolCalls[0].Function.Name != "dispatch_intent" {
+		t.Fatalf("首唤醒应派发一个意图: %+v", r1.Choices)
+	}
+	r2 := simChat(toolMsgs(1), specs)
+	if len(r2.Choices) == 0 || len(r2.Choices[0].Message.ToolCalls) != 1 ||
+		r2.Choices[0].Message.ToolCalls[0].Function.Name != "prove_done" {
+		t.Fatalf("次唤醒应 prove_done: %+v", r2.Choices)
+	}
+}

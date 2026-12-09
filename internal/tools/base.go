@@ -146,10 +146,13 @@ type Reporter interface {
 }
 
 // Session HTTP 会话（web_login 建立后 http_fetch/web_crawl 复用：cookie 桶 + 基址）。
+// 图引擎多 worker 并行共享同一会话——Mu 保护 cookie 桶的并发读写（单会话
+// 时代无人竞争，锁开销可忽略）。
 type Session struct {
 	Cookies map[string]string
 	BaseURL string
 	User    string
+	Mu      sync.Mutex `json:"-"`
 }
 
 // Context 工具执行上下文（对应原版 ToolContext）。
@@ -305,13 +308,15 @@ func (tc *Context) doRequest(ctx context.Context, method, rawURL, body string, h
 	}
 	// 响应压入环形缓冲：report_finding 的逐字证据校验以此为准（finding_fp.go）
 	tc.recordResponse(method, finalURL, status, respBody)
-	// Set-Cookie 回写会话
+	// Set-Cookie 回写会话（图引擎下多 worker 并发写同一 cookie 桶，持锁）
 	if follow && tc.Session != nil && tc.Session.Cookies != nil {
+		tc.Session.Mu.Lock()
 		for _, c := range resp.Cookies() {
 			if c.Value != "" {
 				tc.Session.Cookies[c.Name] = c.Value
 			}
 		}
+		tc.Session.Mu.Unlock()
 	}
 	block := DetectBlock(status, resp.Header, respBody)
 	if block != nil && tc.throttle != nil {

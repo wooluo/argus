@@ -37,6 +37,11 @@ type Brief struct {
 	ApprovalGate     agent.ApprovalGate   `json:"-"`
 	// ApprovalAutoRecord 规则自动裁决的审计回调（节点注入，HTTP fire-and-forget）。
 	ApprovalAutoRecord func(tool string, args map[string]any, action, ruleName, risk string) `json:"-"`
+	// EngineMode 自主模式执行引擎：classic（单 ReAct 会话，缺省）/ graph
+	//（planner 读图派发 + N worker 认领，ARTEX 引擎循环语义）。EngineWorkers
+	// graph 模式并行 worker 数（1-4，缺省 2）。
+	EngineMode    string `json:"engine_mode,omitempty"`
+	EngineWorkers int    `json:"engine_workers,omitempty"`
 	// 运行中情报注入：节点轮询 server 攒入队列，agent 循环每步 Drain（蓝本 intel_queue）。
 	IntelQueue agent.IntelQueue `json:"-"`
 	// 项目情报（跨任务持久，任务书携带）。

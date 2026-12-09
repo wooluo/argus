@@ -70,13 +70,16 @@ func persistSession(tc *Context, sess *Session) {
 	_ = os.WriteFile(filepath.Join(dir, fmt.Sprint(tc.ProjectID)+".json"), b, 0o600)
 }
 
-// cookieHeader 会话 Cookie 拼请求头（可叠加一次性覆盖）。
+// cookieHeader 会话 Cookie 拼请求头（可叠加一次性覆盖）。持锁快照——图引擎
+// 下其它 worker 可能同时回写 cookie 桶。
 func cookieHeader(sess *Session, override map[string]string) string {
 	merged := map[string]string{}
 	if sess != nil {
+		sess.Mu.Lock()
 		for k, v := range sess.Cookies {
 			merged[k] = v
 		}
+		sess.Mu.Unlock()
 	}
 	for k, v := range override {
 		merged[k] = v
@@ -512,13 +515,15 @@ func fetchFollowCapture(ctx context.Context, method, u string, headers map[strin
 		return 0, "", u
 	}
 	defer resp.Body.Close()
-	// Set-Cookie 回写会话
+	// Set-Cookie 回写会话（持锁，见 Session.Mu）
 	if sess != nil && sess.Cookies != nil {
+		sess.Mu.Lock()
 		for _, c := range resp.Cookies() {
 			if c.Value != "" {
 				sess.Cookies[c.Name] = c.Value
 			}
 		}
+		sess.Mu.Unlock()
 	}
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	return resp.StatusCode, string(b), resp.Request.URL.String()
