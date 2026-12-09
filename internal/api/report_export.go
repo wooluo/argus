@@ -57,9 +57,11 @@ func (a *API) buildSARIF(projectID int64) (map[string]any, error) {
 	_ = a.DB.QueryRow(`SELECT COALESCE(name,'') FROM projects WHERE id=?`, projectID).Scan(&name)
 	type sarifFinding struct {
 		ID, Name, Severity, Target, Detail, Evidence, Status string
+		POE                                                  int
+		Proof, Verification                                  string
 	}
 	var rows []sarifFinding
-	rrows, err := a.DB.Query(`SELECT id,name,severity,COALESCE(target,''),COALESCE(detail,''),COALESCE(evidence,''),status
+	rrows, err := a.DB.Query(`SELECT id,name,severity,COALESCE(target,''),COALESCE(detail,''),COALESCE(evidence,''),status,poe,COALESCE(proof,''),COALESCE(verification,'')
 		FROM findings WHERE project_id=? ORDER BY id`, projectID)
 	if err != nil {
 		return nil, err
@@ -67,7 +69,7 @@ func (a *API) buildSARIF(projectID int64) (map[string]any, error) {
 	defer rrows.Close()
 	for rrows.Next() {
 		var f sarifFinding
-		if err := rrows.Scan(&f.ID, &f.Name, &f.Severity, &f.Target, &f.Detail, &f.Evidence, &f.Status); err != nil {
+		if err := rrows.Scan(&f.ID, &f.Name, &f.Severity, &f.Target, &f.Detail, &f.Evidence, &f.Status, &f.POE, &f.Proof, &f.Verification); err != nil {
 			return nil, err
 		}
 		rows = append(rows, f)
@@ -102,6 +104,11 @@ func (a *API) buildSARIF(projectID int64) (map[string]any, error) {
 		if f.Evidence != "" {
 			msg += "\n证据: " + runesPrefix(f.Evidence, 300)
 		}
+		if f.Verification == "verified" {
+			msg += "\n证明强度: 服务端已逐字复核绑定流量（POE " + fmt.Sprint(f.POE) + "）"
+		} else if f.Verification == "unverified" {
+			msg += "\n证明强度: 证据绑定未逐字命中（POE " + fmt.Sprint(f.POE) + "）"
+		}
 		results = append(results, map[string]any{
 			"ruleId":  rid,
 			"level":   sarifLevel(f.Severity),
@@ -117,6 +124,11 @@ func (a *API) buildSARIF(projectID int64) (map[string]any, error) {
 				"status":       f.Status,
 				"target":       f.Target,
 				"needs_review": f.Status == "pending" || f.Status == "",
+				// 证据链（ARTEX evidence-first 语义）：POE 自评 + 逐字校验 +
+				// 服务端绑定复核结论，消费方可按 proof-strength 过滤
+				"poe":          f.POE,
+				"proof":        f.Proof,
+				"verification": f.Verification,
 			},
 		})
 	}
@@ -155,7 +167,7 @@ func (a *API) buildReportJSON(projectID int64) (map[string]any, error) {
 	}
 
 	findings := []store.Finding{}
-	frows, err := a.DB.Query(`SELECT id,project_id,name,severity,target,COALESCE(detail,''),COALESCE(evidence,''),COALESCE(poc,''),status,read_at,source,created_at,COALESCE(proof,'') FROM findings WHERE project_id=? ORDER BY id DESC`, projectID)
+	frows, err := a.DB.Query(`SELECT id,project_id,name,severity,target,COALESCE(detail,''),COALESCE(evidence,''),COALESCE(poc,''),status,read_at,source,created_at,COALESCE(proof,''),poe,COALESCE(verification,'') FROM findings WHERE project_id=? ORDER BY id DESC`, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -163,7 +175,7 @@ func (a *API) buildReportJSON(projectID int64) (map[string]any, error) {
 	for frows.Next() {
 		var f store.Finding
 		var readAt sqlNull
-		if err := frows.Scan(&f.ID, &f.ProjectID, &f.Name, &f.Severity, &f.Target, &f.Detail, &f.Evidence, &f.PoC, &f.Status, &readAt, &f.Source, &f.CreatedAt, &f.Proof); err != nil {
+		if err := frows.Scan(&f.ID, &f.ProjectID, &f.Name, &f.Severity, &f.Target, &f.Detail, &f.Evidence, &f.PoC, &f.Status, &readAt, &f.Source, &f.CreatedAt, &f.Proof, &f.POE, &f.Verification); err != nil {
 			return nil, err
 		}
 		f.ReadAt = readAt.value()

@@ -273,9 +273,9 @@ func (WebLoginTool) Execute(ctx context.Context, args map[string]any, tc *Contex
 		_, _, _, _, _, stillLogin = parseLoginForm(body, finalURL)
 	}
 	okLogin := !failed && !stillLogin && (status == 200 || status == 302)
-	// 流量录制（结构化 TrafficLog + 证据痕迹）
-	tc.Reporter.SaveTraffic(ctx, "POST", action, reqBody, status,
-		Truncate(body, 600), "web_login")
+	// 流量录制（结构化 TrafficLog + 证据痕迹；完整响应体供服务端证据复核）
+	trafficSeq := tc.Reporter.SaveTraffic(ctx, "POST", action, reqBody, status,
+		Truncate(body, 600), boundedBody(body), "web_login")
 	tc.Reporter.SaveEvidence(ctx, "traffic", fmt.Sprintf("POST %s %s → %d login_ok=%v → %s",
 		action, uf, status, okLogin, finalURL), map[string]any{"source_tool": "web_login"})
 	var hidden []string
@@ -314,6 +314,7 @@ func (WebLoginTool) Execute(ctx context.Context, args map[string]any, tc *Contex
 		"action": action, "user_field": uf, "pass_field": pf,
 		"hidden_fields": hidden, "final_url": finalURL,
 		"title_hint": title, "body_snippet": Truncate(body, 400),
+		"traffic_ref": fmt.Sprintf("T%d", trafficSeq),
 	}), nil
 }
 
@@ -401,8 +402,8 @@ func (HttpFetchTool) Execute(ctx context.Context, args map[string]any, tc *Conte
 		_ = v
 	}
 	hint := sessionHint(status, body, "")
-	tc.Reporter.SaveTraffic(ctx, method, rawURL, reqBody, status,
-		Truncate(body, 600), "http_fetch")
+	trafficSeq := tc.Reporter.SaveTraffic(ctx, method, rawURL, reqBody, status,
+		Truncate(body, 600), boundedBody(body), "http_fetch")
 	tc.Reporter.SaveEvidence(ctx, "traffic", fmt.Sprintf("%s %s → %d", method, rawURL, status),
 		map[string]any{"body": Truncate(body, 600), "source_tool": "http_fetch"})
 	// 资产回流
@@ -446,6 +447,8 @@ func (HttpFetchTool) Execute(ctx context.Context, args map[string]any, tc *Conte
 		"session_cookies": sessionCookieCount(tc),
 		"hint":            hint, "body_length": len(body), "body": bodyOut,
 		"repeat_count": seenN,
+		// 流量编号：report_finding 的 evidence_refs 引用它做证据绑定
+		"traffic_ref": fmt.Sprintf("T%d", trafficSeq),
 	}
 	if extra != "" {
 		out["note"] = extra

@@ -2,6 +2,8 @@ package tools
 
 import (
 	"context"
+	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -18,7 +20,9 @@ func (ReportFindingTool) Name() string { return "report_finding" }
 func (ReportFindingTool) Description() string {
 	return "创建（上报）一个新漏洞条目——凡是你通过工具验证确认的漏洞（注入回显、响应差异、" +
 		"CSRF、XSS、信息泄露、配置错误等），**必须**用本工具入库。已有条目改状态才用 update_finding。" +
-		"上报后系统自动去重（同名+同目标只保留一条）。"
+		"上报后系统自动去重（同名+同目标只保留一条）。**证据绑定**：http_fetch/web_login 的结果里带 " +
+		"traffic_ref（如 T3）——在 evidence_refs 里引用它并摘录响应原文，平台会在服务端对绑定流量" +
+		"逐字复核摘录，复核命中的发现才标 verified（poe≥3 时）。"
 }
 func (ReportFindingTool) Parameters() map[string]any {
 	return Schema(map[string]any{
@@ -29,6 +33,23 @@ func (ReportFindingTool) Parameters() map[string]any {
 		"evidence": Prop("string", "关键证据原文（回显内容/响应差异摘录）"),
 		"poc":      Prop("string", "复现请求（METHOD URL + 参数）"),
 		"status":   PropEnum("已验证到证据即 confirmed，默认 confirmed", "confirmed", "pending"),
+		"poe": Prop("integer", "证明强度自评 0-4：0=仅推测；1=扫描器告警未复核；2=间接特征（行为差异/旁证）；"+
+			"3=响应原文回显/明确差异；4=可稳定复现的完整利用链。平台按它决定 verified 标注（≥3 且摘录复核命中）"),
+		"evidence_refs": map[string]any{
+			"type": "array",
+			"description": "证据绑定列表（可选但强烈建议）：ref 填 http_fetch/web_login 返回的 traffic_ref（T 编号），" +
+				"quote 填该响应正文里的原文摘录（服务端逐字复核），role 填 request/response/corroboration（缺省 response）。" +
+				"最多 4 条",
+			"items": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"ref":   Prop("string", "流量编号，如 T3"),
+					"quote": Prop("string", "该流量响应正文中的原文摘录（逐字复制，勿改写）"),
+					"role":  PropEnum("证据角色", "response", "request", "corroboration"),
+				},
+				"required": []string{"ref", "quote"},
+			},
+		},
 	}, "name", "severity", "target", "detail")
 }
 func (ReportFindingTool) Execute(ctx context.Context, args map[string]any, tc *Context) (string, error) {
@@ -55,6 +76,14 @@ func (ReportFindingTool) Execute(ctx context.Context, args map[string]any, tc *C
 		Source:   "agent",
 		Status:   status,
 	}
+	// POE 证明强度自评（钳到 0-4）
+	if p := ArgInt(args, "poe", 0); p >= 0 && p <= 4 {
+		f.POE = p
+	}
+	// 证据绑定（最多 4 条；quote 截断防爆）
+	for _, e := range parseEvidenceRefs(args) {
+		f.EvidenceRefs = append(f.EvidenceRefs, e)
+	}
 	// 三轴指纹 + 逐字证据校验（finding_fp.go）：指纹用于节点/server 双端归并
 	// 改名重复上报；proof 记录证据强度，随发现入库在报告里展示。
 	f.Fingerprint = FindingFingerprint(f)
@@ -75,11 +104,53 @@ func (ReportFindingTool) Execute(ctx context.Context, args map[string]any, tc *C
 			"若证据来自 kali/nuclei 等外部工具输出属正常；若来自 http_fetch 的响应，" +
 			"请核对摘录是否为真实回显——编造或臆测的证据会在报告里失去证明强度标注。"
 	}
+	bindNote := ""
+	if n := len(f.EvidenceRefs); n > 0 {
+		bindNote = fmt.Sprintf("已绑定 %d 条流量证据（服务端复核后定 verified/unverified）。", n)
+	}
 	return MustJSON(map[string]any{
-		"ok": true, "finding_id": fid, "proof": proof,
-		"note": "已入库（同名同目标或同指纹只保留一条）。" + proofNote +
+		"ok": true, "finding_id": fid, "proof": proof, "poe": f.POE,
+		"note": "已入库（同名同目标或同指纹只保留一条）。" + proofNote + bindNote +
 			"接下来用 finding_step 记录利用链步骤、update_finding 更新状态",
 	}), nil
+}
+
+// parseEvidenceRefs 解析 report_finding/update_finding 的 evidence_refs 参数
+// （模型常把 ref 传成数字或漏 role；宽容解析，quote 截断 4096）。
+func parseEvidenceRefs(args map[string]any) []EvidenceBinding {
+	raw, ok := args["evidence_refs"].([]any)
+	if !ok {
+		return nil
+	}
+	var out []EvidenceBinding
+	for _, it := range raw {
+		m, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		// ref 宽容解析：模型常传数字（T 编号的 n）
+		ref := strings.TrimSpace(ArgString(m, "ref", ""))
+		if ref == "" {
+			if n := ArgInt(m, "ref", 0); n > 0 {
+				ref = strconv.Itoa(n)
+			}
+		}
+		quote := strings.TrimSpace(ArgString(m, "quote", ""))
+		if ref == "" || quote == "" {
+			continue
+		}
+		role := ArgString(m, "role", "response")
+		if role != "request" && role != "response" && role != "corroboration" {
+			role = "response"
+		}
+		out = append(out, EvidenceBinding{
+			Ref: Truncate(ref, 32), Quote: Truncate(quote, 4096), Role: role,
+		})
+		if len(out) >= 4 {
+			break
+		}
+	}
+	return out
 }
 
 func init() { Register(ReportFindingTool{}) }
@@ -98,6 +169,19 @@ func (UpdateFindingTool) Parameters() map[string]any {
 		"finding_id": Prop("integer", "漏洞 ID"),
 		"status":     PropEnum("目标状态", "confirmed", "false_positive"),
 		"note":       Prop("string", "验证说明 / 误报原因：写清依据（复核了什么、看到什么），会附在该条目的详情里"),
+		"poe":        Prop("integer", "修正证明强度自评 0-4（可选；report_finding 时已评过则无需重复）"),
+		"evidence_refs": map[string]any{
+			"type":        "array",
+			"description": "补充证据绑定（可选）：ref 填 http_fetch/web_login 返回的 traffic_ref（T 编号），quote 为响应正文原文摘录。整体替换该条目原有绑定",
+			"items": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"ref":   Prop("string", "流量编号，如 T3"),
+					"quote": Prop("string", "响应正文中的原文摘录"),
+					"role":  PropEnum("证据角色", "response", "request", "corroboration"),
+				},
+			},
+		},
 	}, "finding_id", "status", "note")
 }
 func (UpdateFindingTool) Execute(ctx context.Context, args map[string]any, tc *Context) (string, error) {
@@ -110,6 +194,14 @@ func (UpdateFindingTool) Execute(ctx context.Context, args map[string]any, tc *C
 	patch := map[string]any{"status": status}
 	if note != "" {
 		patch["note"] = note
+	}
+	if _, ok := args["poe"]; ok {
+		if p := ArgInt(args, "poe", 0); p >= 0 && p <= 4 {
+			patch["poe"] = p
+		}
+	}
+	if refs := parseEvidenceRefs(args); len(refs) > 0 {
+		patch["evidence_refs"] = refs
 	}
 	if err := tc.Reporter.UpdateFinding(ctx, fid, patch); err != nil {
 		return "", err

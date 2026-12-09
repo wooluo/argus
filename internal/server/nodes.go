@@ -904,6 +904,7 @@ func (n *NodeAPI) ReportResult(w http.ResponseWriter, r *http.Request) {
 			RequestBody     string `json:"request_body"`
 			Status          int    `json:"status"`
 			ResponseSnippet string `json:"response_snippet"`
+			ResponseBody    string `json:"response_body"`
 			SourceTool      string `json:"source_tool"`
 		} `json:"traffic"`
 		Report string           `json:"report"` // 任务最终 Markdown 报告（落 reports 表）
@@ -1024,6 +1025,7 @@ func (n *NodeAPI) persistNodeBatch(taskID int64, findings, assets, logs, traffic
 			RequestBody     string `json:"request_body"`
 			Status          int    `json:"status"`
 			ResponseSnippet string `json:"response_snippet"`
+			ResponseBody    string `json:"response_body"`
 			SourceTool      string `json:"source_tool"`
 		} `json:"traffic"`
 		Knowledge    []api.KnowledgeIn        `json:"knowledge"`
@@ -1033,6 +1035,15 @@ func (n *NodeAPI) persistNodeBatch(taskID int64, findings, assets, logs, traffic
 	_ = json.Unmarshal(buf, &req)
 	var projectID int64
 	_ = n.DB.QueryRow(`SELECT project_id FROM tasks WHERE id=?`, taskID).Scan(&projectID)
+	// 流量先于发现落库：同批次里 report_finding 的 evidence_refs 引用的流量
+	//（http_fetch 先录流、后上报发现）必须先到位，服务端复核才有比对对象。
+	// 入库顺序 = 任务内流量编号（T<n> 按 id 升序第 n 行对齐）。
+	for _, t := range req.Traffic {
+		_, _ = n.DB.Exec(`INSERT INTO traffic_logs(project_id,task_id,method,url,request_body,status,response_snippet,response_body,source_tool)
+			SELECT project_id,?,?,?,?,?,?,?,? FROM tasks WHERE id=?`,
+			taskID, t.Method, t.URL, t.RequestBody, t.Status, t.ResponseSnippet,
+			tools.Truncate(t.ResponseBody, 1<<18), t.SourceTool, taskID)
+	}
 	// 经验入库（任务后复盘 / knowledge_save / 验证过的凭据）。单条失败不影响
 	// 其余落库——发现与日志比知识条目要紧。
 	for _, k := range req.Knowledge {
@@ -1044,7 +1055,7 @@ func (n *NodeAPI) persistNodeBatch(taskID int64, findings, assets, logs, traffic
 	// 的状态更新（finding_updates）、最终结果的全量对账（finding_upserts）。
 	for _, group := range [][]nodeFinding{req.Findings, req.FindingUpdates, req.FindingUpserts} {
 		for _, f := range group {
-			if err := n.upsertFinding(projectID, f); err != nil {
+			if err := n.upsertFinding(projectID, taskID, f); err != nil {
 				return err
 			}
 		}
@@ -1073,11 +1084,6 @@ func (n *NodeAPI) persistNodeBatch(taskID int64, findings, assets, logs, traffic
 			"data": map[string]any{"stage": l.Stage, "tool": l.Tool, "content": l.Content},
 			"time": store.Now(),
 		})
-	}
-	for _, t := range req.Traffic {
-		_, _ = n.DB.Exec(`INSERT INTO traffic_logs(project_id,task_id,method,url,request_body,status,response_snippet,source_tool)
-			SELECT project_id,?,?,?,?,?,?,? FROM tasks WHERE id=?`,
-			taskID, t.Method, t.URL, t.RequestBody, t.Status, t.ResponseSnippet, t.SourceTool, taskID)
 	}
 	// 探索图写回：节点序号全局对齐（Seq），锚点解析资产 id——放在资产落库
 	// 之后，同批次回流的资产也能被锚定
@@ -1252,7 +1258,11 @@ type nodeFinding struct {
 	Fingerprint string `json:"fingerprint,omitempty"`
 	// Proof 逐字证据校验结果（verbatim/normalized/空）。
 	Proof string `json:"proof,omitempty"`
-	Steps []struct {
+	// POE 证明强度自评 0-4 + EvidenceRefs 证据绑定（发现↔流量 T 编号）——
+	// server 对绑定流量逐字复核后定 verification。
+	POE          int                     `json:"poe,omitempty"`
+	EvidenceRefs []tools.EvidenceBinding `json:"evidence_refs,omitempty"`
+	Steps        []struct {
 		Note       string `json:"note"`
 		Request    string `json:"request"`
 		Response   string `json:"response"`
@@ -1272,7 +1282,7 @@ type nodeFinding struct {
 // 永远到不了 server（阶段模式的「AI 验证」阶段因此形同虚设），插入时也没写
 // status；且发现已存在时照样取 LastInsertId——单连接下拿到的是这条连接上一次
 // 成功插入的任意行，步骤被挂到了错误的发现上。
-func (n *NodeAPI) upsertFinding(projectID int64, f nodeFinding) error {
+func (n *NodeAPI) upsertFinding(projectID, taskID int64, f nodeFinding) error {
 	fp := tools.FindingFingerprint(tools.Finding{
 		Name: f.Name, Target: f.Target, Detail: f.Detail, Evidence: f.Evidence, PoC: f.PoC,
 	})
@@ -1293,9 +1303,9 @@ func (n *NodeAPI) upsertFinding(projectID int64, f nodeFinding) error {
 		if status == "" {
 			status = "pending"
 		}
-		res, err := n.DB.Exec(`INSERT INTO findings(project_id,name,severity,target,detail,evidence,poc,status,source,fingerprint,proof)
-			VALUES(?,?,?,?,?,?,?,?,'node',?,?)`,
-			projectID, f.Name, sev, f.Target, f.Detail, f.Evidence, f.PoC, status, fp, f.Proof)
+		res, err := n.DB.Exec(`INSERT INTO findings(project_id,name,severity,target,detail,evidence,poc,status,source,fingerprint,proof,poe)
+			VALUES(?,?,?,?,?,?,?,?,'node',?,?,?)`,
+			projectID, f.Name, sev, f.Target, f.Detail, f.Evidence, f.PoC, status, fp, f.Proof, f.POE)
 		if err != nil {
 			return err
 		}
@@ -1308,8 +1318,9 @@ func (n *NodeAPI) upsertFinding(projectID int64, f nodeFinding) error {
 			evidence=COALESCE(NULLIF(?,''),evidence), poc=COALESCE(NULLIF(?,''),poc),
 			status=COALESCE(NULLIF(?,''),status),
 			fingerprint=CASE WHEN fingerprint='' THEN ? ELSE fingerprint END,
-			proof=COALESCE(NULLIF(?,''),proof) WHERE id=?`,
-			f.Severity, f.Detail, f.Evidence, f.PoC, f.Status, fp, f.Proof, id); err != nil {
+			proof=COALESCE(NULLIF(?,''),proof),
+			poe=CASE WHEN ?>0 THEN ? ELSE poe END WHERE id=?`,
+			f.Severity, f.Detail, f.Evidence, f.PoC, f.Status, fp, f.Proof, f.POE, f.POE, id); err != nil {
 			return err
 		}
 		if _, err := n.DB.Exec(`DELETE FROM finding_steps WHERE finding_id=?`, id); err != nil {
@@ -1323,7 +1334,86 @@ func (n *NodeAPI) upsertFinding(projectID int64, f nodeFinding) error {
 			return err
 		}
 	}
+	// 证据绑定复核（ARTEX evidence verification）：引用的任务内流量 →
+	// traffic_logs（按 id 升序第 n 行），摘录逐字比对（tools.QuoteMatch——与节点
+	// 侧环形缓冲同一实现）。复核结论：任一命中且 poe≥3 → verified；有绑定流量
+	// 可比对但全未命中 → unverified；无绑定不动。绑定行整体替换（幂等）。
+	if len(f.EvidenceRefs) > 0 {
+		rows, terr := n.DB.Query(`SELECT id, COALESCE(response_body,'') FROM traffic_logs WHERE task_id=? ORDER BY id`, taskID)
+		if terr != nil {
+			return terr
+		}
+		var bodies []string
+		var trafficIDs []int64
+		for rows.Next() {
+			var tid int64
+			var body string
+			if rows.Scan(&tid, &body) == nil {
+				trafficIDs = append(trafficIDs, tid)
+				bodies = append(bodies, body)
+			}
+		}
+		rows.Close()
+		resolved, anyMatch, best := 0, false, ""
+		if _, err := n.DB.Exec(`DELETE FROM finding_evidence WHERE finding_id=?`, id); err != nil {
+			return err
+		}
+		for _, e := range f.EvidenceRefs {
+			idx := trafficRefIndex(e.Ref) // T<n> → n-1
+			if idx < 0 || idx >= len(bodies) {
+				// 引用解不到（流量丢失/编号越界）——绑定留痕，复核空
+				_, _ = n.DB.Exec(`INSERT INTO finding_evidence(project_id,finding_id,traffic_id,ref,role,quote,verified)
+					VALUES(?,?,?,?,?,?, '')`, projectID, id, 0, e.Ref, e.Role, e.Quote)
+				continue
+			}
+			resolved++
+			verified := tools.QuoteMatch(bodies[idx], e.Quote)
+			if verified != "" {
+				anyMatch = true
+				if verified == "verbatim" || best == "" {
+					best = verified
+				}
+			}
+			_, _ = n.DB.Exec(`INSERT INTO finding_evidence(project_id,finding_id,traffic_id,ref,role,quote,verified)
+				VALUES(?,?,?,?,?,?,?)`, projectID, id, trafficIDs[idx], e.Ref, e.Role, e.Quote, verified)
+		}
+		verification := ""
+		switch {
+		case anyMatch && f.POE >= 3:
+			verification = "verified"
+		case resolved > 0 && !anyMatch:
+			// 有可比对的绑定流量但摘录全未命中——证据与主张对不上才叫
+			// unverified；命中了但 POE<3 只是强度不足，不标
+			verification = "unverified"
+		}
+		// proof 以服务端复核为准（有绑定时覆盖节点环形缓冲的即时判定）
+		if best != "" {
+			_, _ = n.DB.Exec(`UPDATE findings SET verification=?, proof=? WHERE id=?`,
+				verification, best, id)
+		} else {
+			_, _ = n.DB.Exec(`UPDATE findings SET verification=? WHERE id=?`, verification, id)
+		}
+	}
 	return nil
+}
+
+// trafficRefIndex T<n> 引用 → 0 起下标；解析失败返回 -1。
+func trafficRefIndex(ref string) int {
+	ref = strings.TrimSpace(strings.ToUpper(ref))
+	if !strings.HasPrefix(ref, "T") || len(ref) < 2 {
+		return -1
+	}
+	n := 0
+	for _, c := range ref[1:] {
+		if c < '0' || c > '9' {
+			return -1
+		}
+		n = n*10 + int(c-'0')
+		if n > 1_000_000 {
+			return -1
+		}
+	}
+	return n - 1
 }
 
 // stagedOrder 阶段模式流水线顺序（与 pipeline.STAGES 一致，看板进度条同序）。
@@ -1391,6 +1481,7 @@ func (n *NodeAPI) Progress(w http.ResponseWriter, r *http.Request) {
 			RequestBody     string `json:"request_body"`
 			Status          int    `json:"status"`
 			ResponseSnippet string `json:"response_snippet"`
+			ResponseBody    string `json:"response_body"`
 			SourceTool      string `json:"source_tool"`
 		} `json:"traffic"`
 		Knowledge      []api.KnowledgeIn `json:"knowledge"`

@@ -170,6 +170,11 @@ type Finding struct {
 	// （空白归一后命中）/ 空（未命中或来自外部工具输出）。发现页与报告按
 	// 证明强度标注，空不代表误报。
 	Proof string `json:"proof,omitempty"`
+	// POE 证明强度自评 0-4（ARTEX POE level）；Verification 服务端证据绑定
+	// 复核结论：verified（任一摘录逐字命中绑定流量且 poe≥3）/ unverified
+	//（有绑定流量可比对但全未命中）/ 空（未做绑定复核）。
+	POE          int    `json:"poe,omitempty"`
+	Verification string `json:"verification,omitempty"`
 	// Unread 未读标记（蓝本契约：read_at is None；发现页徽标/已读逻辑依赖）
 	Unread bool `json:"unread"`
 }

@@ -94,6 +94,10 @@ type Finding struct {
 	Fingerprint string `json:"fingerprint,omitempty"`
 	// Proof 逐字证据校验（tools.Context.VerifyEvidence）：verbatim/normalized/空。
 	Proof string `json:"proof,omitempty"`
+	// POE 证明强度自评 0-4 + EvidenceRefs 证据绑定（发现↔流量），server 复核后
+	// 定 verification（见 tools.Finding 字段注释）。
+	POE          int                     `json:"poe,omitempty"`
+	EvidenceRefs []tools.EvidenceBinding `json:"evidence_refs,omitempty"`
 }
 
 type Asset struct {
@@ -147,13 +151,17 @@ type Result struct {
 }
 
 // TrafficItem 结构化流量（http_fetch/web_login 自动录制，server 落 traffic_logs）。
+// Seq 是任务内流量编号（SaveTraffic 返回值，模型以 T<n> 引用；server 按入库
+// 顺序对齐，不信任传输值）。ResponseBody 为取证比对用的完整响应体（≤256 KiB）。
 type TrafficItem struct {
 	Method          string `json:"method"`
 	URL             string `json:"url"`
 	RequestBody     string `json:"request_body"`
 	Status          int    `json:"status"`
 	ResponseSnippet string `json:"response_snippet"`
+	ResponseBody    string `json:"response_body,omitempty"`
 	SourceTool      string `json:"source_tool"`
+	Seq             int64  `json:"seq,omitempty"`
 }
 
 // memReporter 缓冲式 Reporter：工具产出先攒在内存（阶段间 _data_summary 直接
@@ -445,6 +453,13 @@ func (m *memReporter) UpdateFinding(_ context.Context, id int64, patch map[strin
 	if ss, ok := patch["steps"].([]tools.FindingStep); ok {
 		f.Steps = ss
 	}
+	// POE 修正与证据绑定补充（update_finding 传入；server 复核口径见 upsertFinding）
+	if p, ok := patch["poe"].(int); ok && p >= 0 && p <= 4 {
+		f.POE = p
+	}
+	if refs, ok := patch["evidence_refs"].([]tools.EvidenceBinding); ok {
+		f.EvidenceRefs = refs
+	}
 	m.markDirtyLocked(id)
 	m.flushLocked()
 	return nil
@@ -490,16 +505,21 @@ func (m *memReporter) SaveEvidence(_ context.Context, typ, content string, meta 
 }
 
 // SaveTraffic 结构化流量录制（蓝本 record_traffic 落 TrafficLog，节点回传 server）。
+// 返回任务内流量编号（数组序 +1）：工具把它以 T<n> 回给模型，report_finding 的
+// evidence_refs 引用它做证据绑定；server 按入库顺序对齐。
 func (m *memReporter) SaveTraffic(_ context.Context, method, rawURL, reqBody string,
-	status int, snippet, sourceTool string) {
+	status int, snippet, responseBody, sourceTool string) int64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	seq := int64(len(m.res.Traffic)) + 1 // 1 起（append 前取长度）
 	m.res.Traffic = append(m.res.Traffic, TrafficItem{
 		Method: method, URL: rawURL, RequestBody: tools.Truncate(reqBody, 4000),
 		Status: status, ResponseSnippet: tools.Truncate(snippet, 4000),
-		SourceTool: sourceTool,
+		ResponseBody: tools.Truncate(responseBody, 1<<18),
+		SourceTool:   sourceTool, Seq: seq,
 	})
 	m.flushLocked()
+	return seq
 }
 
 // SaveSession 会话上报（复用 assets 通道 type=session，零迁移；server 侧

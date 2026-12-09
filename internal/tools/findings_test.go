@@ -13,7 +13,8 @@ type captureReporter struct {
 
 func (r *captureReporter) SaveAsset(context.Context, string, string, map[string]any)      {}
 func (r *captureReporter) SaveSession(context.Context, string, string, map[string]string) {}
-func (r *captureReporter) SaveTraffic(context.Context, string, string, string, int, string, string) {
+func (r *captureReporter) SaveTraffic(context.Context, string, string, string, int, string, string, string) int64 {
+	return 0
 }
 func (r *captureReporter) SaveEvidence(context.Context, string, string, map[string]any)  {}
 func (r *captureReporter) SaveKnowledge(context.Context, Knowledge) error                { return nil }

@@ -22,8 +22,22 @@ func genReport(ctx context.Context, b Brief, rep *memReporter, client *llm.Clien
 	var confirmed []string
 	var pending []string
 	for _, f := range m.Findings {
-		item := fmt.Sprintf("- [%s] %s @ %s（%s）\n  详情: %s\n  PoC: %s",
-			f.Severity, f.Name, f.Target, orDefault(f.Status, "unknown"),
+		// 证明强度标注（ARTEX evidence-first 语义）：服务端复核 verified 的
+		// 条目报告里亮出来，未复核命中/未绑定的如实呈现
+		strength := ""
+		switch {
+		case f.POE >= 3 && f.Proof == "verbatim":
+			strength = fmt.Sprintf("，POE %d/证据逐字命中", f.POE)
+		case f.POE >= 3 && f.Proof == "normalized":
+			strength = fmt.Sprintf("，POE %d/证据归一命中", f.POE)
+		case f.POE > 0:
+			strength = fmt.Sprintf("，POE %d", f.POE)
+		}
+		if len(f.EvidenceRefs) > 0 {
+			strength += fmt.Sprintf("，绑定 %d 条流量证据", len(f.EvidenceRefs))
+		}
+		item := fmt.Sprintf("- [%s] %s @ %s（%s%s）\n  详情: %s\n  PoC: %s",
+			f.Severity, f.Name, f.Target, orDefault(f.Status, "unknown"), strength,
 			trunc(redactEvidence(f.Detail), 500),
 			trunc(redactEvidence(f.PoC), 300))
 		if f.Status == "pending" || f.Status == "" {

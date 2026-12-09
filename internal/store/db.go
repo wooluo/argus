@@ -156,6 +156,13 @@ var alters = []string{
 	`ALTER TABLE findings ADD COLUMN fingerprint TEXT NOT NULL DEFAULT ''`,
 	// 逐字证据校验结果：verbatim / normalized / 空（未命中或外部工具输出）
 	`ALTER TABLE findings ADD COLUMN proof TEXT NOT NULL DEFAULT ''`,
+	// POE 证明强度自评 0-4（ARTEX POE level）：0=仅推测 … 4=可稳定复现的完整
+	// 利用链。verification=verified 需要 poe≥3 且证据摘录在绑定流量里逐字命中。
+	`ALTER TABLE findings ADD COLUMN poe INTEGER NOT NULL DEFAULT 0`,
+	// 服务端复核结论：verified / unverified / 空（未做证据绑定复核）
+	`ALTER TABLE findings ADD COLUMN verification TEXT NOT NULL DEFAULT ''`,
+	// 取证比对用的完整响应体（≤256 KiB；snippet 仍供 UI 展示）
+	`ALTER TABLE traffic_logs ADD COLUMN response_body TEXT NOT NULL DEFAULT ''`,
 }
 
 var findingFpIndex = `CREATE INDEX IF NOT EXISTS idx_findings_fp ON findings(project_id, fingerprint)`
@@ -369,6 +376,22 @@ var migrations = []string{
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_graph_anchors_node ON graph_anchors(node_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_graph_anchors_asset ON graph_anchors(project_id, asset_id)`,
+	// ---- 证据绑定（ARTEX evidence binding：发现 ↔ 具体流量记录） ----
+	// ref 是任务内流量编号（节点 SaveTraffic 返回、模型以 T<n> 引用），server
+	// 落 traffic_logs 后按 task 内顺序对齐；verified 是服务端逐字复核结果
+	//（verbatim/normalized/空=未命中或流量缺失）。每次上报整体替换。
+	`CREATE TABLE IF NOT EXISTS finding_evidence (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		project_id INTEGER NOT NULL,
+		finding_id INTEGER NOT NULL,
+		traffic_id INTEGER NOT NULL DEFAULT 0,
+		ref TEXT NOT NULL DEFAULT '',
+		role TEXT NOT NULL DEFAULT 'response',
+		quote TEXT NOT NULL DEFAULT '',
+		verified TEXT NOT NULL DEFAULT '',
+		created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_finding_evidence_finding ON finding_evidence(finding_id)`,
 }
 
 // GetSetting 读 settings 表；不存在返回空串。

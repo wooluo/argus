@@ -247,10 +247,35 @@ func (a *API) FindingEvidence(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	trows.Close()
+	// 证据绑定明细（ARTEX evidence binding）：流量引用 + 服务端逐字复核结果
+	bindings := []map[string]any{}
+	brows, _ := a.DB.Query(`SELECT e.traffic_id, e.ref, e.role, e.quote, e.verified,
+		t.method, t.url, t.status
+		FROM finding_evidence e LEFT JOIN traffic_logs t ON t.id = e.traffic_id
+		WHERE e.finding_id=? ORDER BY e.id`, id)
+	for brows.Next() {
+		var trafficID int64
+		var ref, role, quote, verified string
+		var method, url sql.NullString
+		var status sql.NullInt64
+		if brows.Scan(&trafficID, &ref, &role, &quote, &verified, &method, &url, &status) == nil {
+			item := map[string]any{
+				"traffic_id": trafficID, "ref": ref, "role": role,
+				"quote": quote, "verified": verified,
+			}
+			if trafficID > 0 {
+				item["traffic"] = map[string]any{
+					"method": method.String, "url": url.String, "status": status.Int64,
+				}
+			}
+			bindings = append(bindings, item)
+		}
+	}
+	brows.Close()
 	respondJSON(w, 200, map[string]any{
 		"finding": map[string]any{
 			"name": f.Name, "detail": f.Detail, "evidence": f.Evidence, "target": f.Target},
-		"steps": steps, "traffic": traffic,
+		"steps": steps, "traffic": traffic, "bindings": bindings,
 	})
 }
 

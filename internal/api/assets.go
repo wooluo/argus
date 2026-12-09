@@ -111,7 +111,7 @@ func (a *API) ListFindings(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query().Get("q")
 	limit := clampInt(r.URL.Query().Get("limit"), 500, 1, 5000)
 
-	sqlw := `SELECT id,project_id,name,severity,target,detail,evidence,poc,status,read_at,source,created_at,proof FROM findings`
+	sqlw := `SELECT id,project_id,name,severity,target,detail,evidence,poc,status,read_at,source,created_at,proof,poe,verification FROM findings`
 	cond := []string{}
 	args := []any{}
 	if pid > 0 {
@@ -146,7 +146,7 @@ func (a *API) ListFindings(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var f store.Finding
 		var readAt sqlNull
-		if err := rows.Scan(&f.ID, &f.ProjectID, &f.Name, &f.Severity, &f.Target, &f.Detail, &f.Evidence, &f.PoC, &f.Status, &readAt, &f.Source, &f.CreatedAt, &f.Proof); err != nil {
+		if err := rows.Scan(&f.ID, &f.ProjectID, &f.Name, &f.Severity, &f.Target, &f.Detail, &f.Evidence, &f.PoC, &f.Status, &readAt, &f.Source, &f.CreatedAt, &f.Proof, &f.POE, &f.Verification); err != nil {
 			respondErr(w, 500, err.Error())
 			return
 		}
@@ -230,8 +230,8 @@ func (a *API) UpdateFindingStatus(w http.ResponseWriter, r *http.Request) {
 func (a *API) getFinding(w http.ResponseWriter, id int64) {
 	var f store.Finding
 	var readAt sqlNull
-	err := a.DB.QueryRow(`SELECT id,project_id,name,severity,target,detail,evidence,poc,status,read_at,source,created_at,proof FROM findings WHERE id=?`, id).
-		Scan(&f.ID, &f.ProjectID, &f.Name, &f.Severity, &f.Target, &f.Detail, &f.Evidence, &f.PoC, &f.Status, &readAt, &f.Source, &f.CreatedAt, &f.Proof)
+	err := a.DB.QueryRow(`SELECT id,project_id,name,severity,target,detail,evidence,poc,status,read_at,source,created_at,proof,poe,verification FROM findings WHERE id=?`, id).
+		Scan(&f.ID, &f.ProjectID, &f.Name, &f.Severity, &f.Target, &f.Detail, &f.Evidence, &f.PoC, &f.Status, &readAt, &f.Source, &f.CreatedAt, &f.Proof, &f.POE, &f.Verification)
 	if err != nil {
 		respondErr(w, 404, "finding not found")
 		return

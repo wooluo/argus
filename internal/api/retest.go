@@ -91,12 +91,15 @@ func (r *retestReporter) SaveEvidence(ctx context.Context, typ, content string, 
 func (r *retestReporter) SaveAsset(context.Context, string, string, map[string]any)      {}
 func (r *retestReporter) SaveSession(context.Context, string, string, map[string]string) {}
 
-// SaveTraffic 复测也走结构化流量录制（重放报文留痕）。
+// SaveTraffic 复测也走结构化流量录制（重放报文留痕；task_id=0 不参与证据
+// 绑定复核，返回编号无意义）。
 func (r *retestReporter) SaveTraffic(ctx context.Context, method, rawURL, reqBody string,
-	status int, snippet, sourceTool string) {
+	status int, snippet, responseBody, sourceTool string) int64 {
 	_, _ = r.db.ExecContext(ctx,
-		"INSERT INTO traffic_logs (project_id, task_id, method, url, request_body, status, response_snippet, source_tool) VALUES (?,?,0,?,?,?,?,?)",
-		r.project, method, rawURL, reqBody, status, tools.Truncate(snippet, 600), sourceTool)
+		"INSERT INTO traffic_logs (project_id, task_id, method, url, request_body, status, response_snippet, response_body, source_tool) VALUES (?,?,0,?,?,?,?,?,?)",
+		r.project, method, rawURL, reqBody, status, tools.Truncate(snippet, 600),
+		tools.Truncate(responseBody, 1<<18), sourceTool)
+	return 0
 }
 func (r *retestReporter) SaveFinding(context.Context, tools.Finding) (int64, error)     { return 0, nil }
 func (r *retestReporter) UpdateFinding(context.Context, int64, map[string]any) error    { return nil }

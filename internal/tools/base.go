@@ -50,8 +50,24 @@ type Finding struct {
 	// 回退精确去重。
 	Fingerprint string `json:"fingerprint,omitempty"`
 	// Proof 逐字证据校验结果：verbatim（逐字命中响应原文）/ normalized
-	// （归一后命中）/ 空（未命中或来自外部工具输出）。报告按证明强度标注。
+	//（归一后命中）/ 空（未命中或来自外部工具输出）。报告按证明强度标注。
 	Proof string `json:"proof,omitempty"`
+	// POE 证明强度自评 0-4（ARTEX POE level 语义）：0=仅推测，1=扫描器告警，
+	// 2=间接特征，3=响应原文回显/差异，4=可稳定复现的完整利用链。
+	// verification=verified 需要 ≥3 且证据摘录在绑定流量里逐字命中（server 复核）。
+	POE int `json:"poe,omitempty"`
+	// EvidenceRefs 证据绑定：发现 ↔ 具体流量记录（ARTEX evidence binding 语义）。
+	// Ref 是 SaveTraffic 返回的任务内流量编号（T1、T2…，http_fetch/web_login 的
+	// 结果里带 traffic_ref）；server 按 task 内顺序对齐 traffic_logs 后逐字复核
+	// Quote——编造的摘录在服务端复核时无所遁形，重启后仍可追溯。
+	EvidenceRefs []EvidenceBinding `json:"evidence_refs,omitempty"`
+}
+
+// EvidenceBinding 一条证据绑定（ref + 摘录 + 角色）。
+type EvidenceBinding struct {
+	Ref   string `json:"ref"`            // 任务内流量编号（T<n>）
+	Quote string `json:"quote"`          // 从该流量响应体里逐字核对的摘录
+	Role  string `json:"role,omitempty"` // request/response/corroboration（缺省 response）
 }
 
 // Knowledge 一条待沉淀的经验（节点 → server 知识库）。三层文档：Title 具体
@@ -110,7 +126,10 @@ type Reporter interface {
 	// SaveEvidence 固化证据（http 流量/命令输出）。
 	SaveEvidence(ctx context.Context, typ, content string, meta map[string]any)
 	// SaveTraffic 结构化流量录制（http_fetch/web_login 自动落 TrafficLog，可回放）。
-	SaveTraffic(ctx context.Context, method, rawURL, reqBody string, status int, snippet, sourceTool string)
+	// responseBody 是取证比对用的完整响应体（上限 256 KiB，区别于给 UI 的短
+	// snippet）。返回任务内流量编号（1 起）——工具把它以 T<n> 形式回给模型，
+	// report_finding 的 evidence_refs 引用它做证据绑定。
+	SaveTraffic(ctx context.Context, method, rawURL, reqBody string, status int, snippet, responseBody, sourceTool string) int64
 	// SaveSession 登录会话上报（server 侧重放复放认证后请求用；节点本地另有磁盘持久化）。
 	SaveSession(ctx context.Context, baseURL, user string, cookies map[string]string)
 	// SaveKnowledge 沉淀可复用经验（经 server 落知识库，后续任务携带索引）。

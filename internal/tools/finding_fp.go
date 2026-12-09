@@ -156,6 +156,24 @@ func stripProofMarks(s string) string {
 	return truncMarkRE.ReplaceAllString(s, "")
 }
 
+// QuoteMatch 判定摘录是否逐字/归一出现在响应正文里。节点侧（VerifyEvidence
+// 的环形缓冲）与 server 侧（finding_evidence 复核，traffic_logs.response_body）
+// 共用同一实现——两端判定口径必须一致，否则同一摘录两端给出不同证明强度。
+// 返回 "verbatim" / "normalized" / ""（未命中）。
+func QuoteMatch(body, quote string) string {
+	q := strings.TrimSpace(stripProofMarks(quote))
+	if q == "" || body == "" {
+		return ""
+	}
+	if strings.Contains(body, q) {
+		return "verbatim"
+	}
+	if strings.Contains(normProofText(body), normProofText(q)) {
+		return "normalized"
+	}
+	return ""
+}
+
 // VerifyEvidence 逐字证据校验：证据摘录是否出现在最近录制的响应原文里。
 // 返回 "verbatim"（原文逐字命中）/ "normalized"（空白归一后命中）/ ""（未命中）。
 // 只覆盖平台自研 HTTP 工具的录制窗口——kali_exec/nuclei 等外部工具输出不在
@@ -164,23 +182,14 @@ func (tc *Context) VerifyEvidence(evidence string) string {
 	if tc == nil {
 		return ""
 	}
-	evRaw := strings.TrimSpace(stripProofMarks(evidence))
-	if evRaw == "" {
+	if strings.TrimSpace(stripProofMarks(evidence)) == "" {
 		return ""
 	}
-	evNorm := normProofText(evRaw)
 	tc.respMu.Lock()
 	defer tc.respMu.Unlock()
 	for i := len(tc.respRing) - 1; i >= 0; i-- { // 最近响应优先
-		body := tc.respRing[i].body
-		if body == "" {
-			continue
-		}
-		if strings.Contains(body, evRaw) {
-			return "verbatim"
-		}
-		if strings.Contains(normProofText(body), evNorm) {
-			return "normalized"
+		if m := QuoteMatch(tc.respRing[i].body, evidence); m != "" {
+			return m
 		}
 	}
 	return ""
@@ -194,7 +203,7 @@ type respRecord struct {
 }
 
 const (
-	respRingCap   = 32    // 保留最近 32 条响应
+	respRingCap   = 32      // 保留最近 32 条响应
 	respBodyLimit = 1 << 18 // 单条响应体留 256 KiB，足够证据比对，不撑内存
 )
 
@@ -215,4 +224,13 @@ func (tc *Context) recordResponse(method, rawURL string, status int, body string
 		return
 	}
 	tc.respRing = append(tc.respRing, respRecord{method, rawURL, status, body})
+}
+
+// boundedBody 取证响应体截断（SaveTraffic 的 responseBody 参数用）：与
+// respBodyLimit 同界 256 KiB——证据摘录比对够用，不把 SQLite 撑爆。
+func boundedBody(body string) string {
+	if len(body) > respBodyLimit {
+		return body[:respBodyLimit]
+	}
+	return body
 }

@@ -37,7 +37,8 @@ type countingReporter struct {
 }
 
 func (r *countingReporter) SaveAsset(context.Context, string, string, map[string]any) {}
-func (r *countingReporter) SaveTraffic(context.Context, string, string, string, int, string, string) {
+func (r *countingReporter) SaveTraffic(context.Context, string, string, string, int, string, string, string) int64 {
+	return 0
 }
 func (r *countingReporter) SaveSession(context.Context, string, string, map[string]string) {}
 func (r *countingReporter) SaveEvidence(context.Context, string, string, map[string]any)   {}
