@@ -68,12 +68,16 @@ func Run(ctx context.Context, b Brief, onFlush func(Result) error) *Result {
 	tc.Extra["graph_state_update"] = func(id int64, state string) error {
 		return rep.updateGraphNodeState(context.Background(), id, state)
 	}
-	// HITL 审批门：名单 + 门实现注入 Extra（agent executeOne 执行前检查）
-	if len(b.ApprovalsRequire) > 0 || b.ApprovalGate != nil {
+	// HITL 审批门：名单 + 规则 + 门实现注入 Extra（agent executeOne 执行前检查）
+	if len(b.ApprovalsRequire) > 0 || len(b.ApprovalRules) > 0 || b.ApprovalGate != nil {
 		if tc.Extra == nil {
 			tc.Extra = map[string]any{}
 		}
 		tc.Extra["approvals_require"] = b.ApprovalsRequire
+		tc.Extra["approval_rules"] = b.ApprovalRules
+		if b.ApprovalAutoRecord != nil {
+			tc.Extra["approval_auto_record"] = b.ApprovalAutoRecord
+		}
 		if b.ApprovalGate != nil {
 			tc.Extra["approval_gate"] = b.ApprovalGate
 		}

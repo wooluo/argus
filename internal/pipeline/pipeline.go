@@ -31,9 +31,12 @@ type Brief struct {
 	Scope       []scope.Rule `json:"scope"`
 	AllowHosts  []string     `json:"allow_hosts"`
 	LLM         llm.Config   `json:"llm"`
-	// HITL 审批门：名单由 server Poll 下发，门实现由节点注入（HTTP 回连）。
-	ApprovalsRequire []string           `json:"approvals_require"`
-	ApprovalGate     agent.ApprovalGate `json:"-"`
+	// HITL 审批门：名单与规则由 server Poll 下发，门实现由节点注入（HTTP 回连）。
+	ApprovalsRequire []string             `json:"approvals_require"`
+	ApprovalRules    []tools.ApprovalRule `json:"approval_rules"`
+	ApprovalGate     agent.ApprovalGate   `json:"-"`
+	// ApprovalAutoRecord 规则自动裁决的审计回调（节点注入，HTTP fire-and-forget）。
+	ApprovalAutoRecord func(tool string, args map[string]any, action, ruleName, risk string) `json:"-"`
 	// 运行中情报注入：节点轮询 server 攒入队列，agent 循环每步 Drain（蓝本 intel_queue）。
 	IntelQueue agent.IntelQueue `json:"-"`
 	// 项目情报（跨任务持久，任务书携带）。

@@ -163,6 +163,9 @@ var alters = []string{
 	`ALTER TABLE findings ADD COLUMN verification TEXT NOT NULL DEFAULT ''`,
 	// 取证比对用的完整响应体（≤256 KiB；snippet 仍供 UI 展示）
 	`ALTER TABLE traffic_logs ADD COLUMN response_body TEXT NOT NULL DEFAULT ''`,
+	// 审批门工程化：风险分级（low/medium/high）与裁决来源归因（human/rule/system）
+	`ALTER TABLE approvals ADD COLUMN risk TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE approvals ADD COLUMN decision_source TEXT NOT NULL DEFAULT 'human'`,
 }
 
 var findingFpIndex = `CREATE INDEX IF NOT EXISTS idx_findings_fp ON findings(project_id, fingerprint)`

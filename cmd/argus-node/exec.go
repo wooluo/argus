@@ -40,11 +40,12 @@ type pollTask struct {
 		Model   string `json:"model"`
 		Proxy   string `json:"proxy"`
 	} `json:"llm"`
-	Knowledge        string      `json:"knowledge"`         // server 注入的知识库块
-	ApprovalsRequire []string    `json:"approvals_require"` // HITL 审批名单（空=无审批）
-	Intel            []string    `json:"intel"`             // 项目情报（跨任务持久）
-	Skills           string      `json:"skills"`            // 启用的 Skill 领域知识块
-	MCP              []mcpServer `json:"mcp"`               // 启用的 MCP 服务器（动态注入工具）
+	Knowledge        string               `json:"knowledge"`         // server 注入的知识库块
+	ApprovalsRequire []string             `json:"approvals_require"` // HITL 审批名单（空=无审批）
+	ApprovalRules    []tools.ApprovalRule `json:"approval_rules"`    // 审批规则（allow/deny/ask）
+	Intel            []string             `json:"intel"`             // 项目情报（跨任务持久）
+	Skills           string               `json:"skills"`            // 启用的 Skill 领域知识块
+	MCP              []mcpServer          `json:"mcp"`               // 启用的 MCP 服务器（动态注入工具）
 	Agent            struct {
 		Prompt   string `json:"prompt"`    // hunt 角色自定义系统提示词
 		MaxSteps int    `json:"max_steps"` // 步数预算覆盖（0=默认）
@@ -103,6 +104,12 @@ func (p *pollTask) buildBrief() pipeline.Brief {
 	b.LLM.Proxy = p.LLM.Proxy
 	b.Knowledge = p.Knowledge
 	b.ApprovalsRequire = p.ApprovalsRequire
+	b.ApprovalRules = p.ApprovalRules
+	// 规则自动裁决的审计通道（fire-and-forget：丢审计不阻断执行）；
+	// taskID/projectID 在 Brief 组装时已知，闭包捕获
+	b.ApprovalAutoRecord = func(tool string, args map[string]any, action, ruleName, risk string) {
+		autoApprovalRecord(b.TaskID, b.ProjectID, tool, args, action, ruleName, risk)
+	}
 	b.Intel = p.Intel
 	b.Skills = p.Skills
 	b.AgentPrompt = p.Agent.Prompt

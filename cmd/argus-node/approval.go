@@ -78,3 +78,18 @@ func (g approvalGate) poll(id int64) string {
 	_ = json.Unmarshal(body, &s)
 	return s.Status
 }
+
+// autoApprovalRecord 规则自动裁决（allow/deny）的审计上报：fire-and-forget，
+// 独立 goroutine 发送——审计丢了不该阻断工具执行。
+func autoApprovalRecord(taskID, projectID int64, tool string, args map[string]any, action, ruleName, risk string) {
+	payload := map[string]any{
+		"task_id": taskID, "project_id": projectID,
+		"tool": tool, "args": args, "action": action,
+		"rule": ruleName, "risk": risk,
+	}
+	go func() {
+		if code, _, err := call("POST", "/api/nodes/approvals/auto", payload); err != nil || (code != 200 && code != 201) {
+			log.Printf("[approval] 自动裁决审计上报失败 tool=%s rule=%s code=%d err=%v", tool, ruleName, code, err)
+		}
+	}()
+}

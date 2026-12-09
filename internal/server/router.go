@@ -181,12 +181,13 @@ func NewRouter(a *api.API, bus *events.Bus, am *auth.Middleware, nodeAuth *auth.
 		apig.Put("/api/dashboard/sources", a.PutSources)
 		apig.Get("/api/system/logs", a.SystemLogs)
 
-		// Approvals 域（蓝本 api/approvals.py：高危工具调用审批）
+		// Approvals 域（蓝本 api/approvals.py：高危工具调用审批 + 规则/批量/历史）
 		apig.Route("/api/approvals", func(ar chi.Router) {
 			ar.Get("/", a.ListApprovals)
 			ar.Get("/config", a.GetApprovalConfig)
 			ar.Put("/config", a.PutApprovalConfig)
 			ar.Post("/{id}/decide", a.DecideApproval)
+			ar.Post("/batch", a.BatchDecideApprovals)
 		})
 
 		// SSH 引导式节点部署（管理面；节点网 register/heartbeat 在下方独立鉴权域）
@@ -234,8 +235,10 @@ func NewRouter(a *api.API, bus *events.Bus, am *auth.Middleware, nodeAuth *auth.
 			ng.Get("/poll", nodeAPI.Poll)
 			ng.Post("/result", nodeAPI.ReportResult)
 			ng.Post("/progress", nodeAPI.Progress)
-			// HITL 审批门：节点写 pending + 轮询决定（管理面 /api/approvals 决策）
+			// HITL 审批门：节点写 pending + 轮询决定（管理面 /api/approvals 决策）；
+			// 规则自动裁决走 /approvals/auto 审计留痕（fire-and-forget）
 			ng.Post("/approvals", nodeAPI.CreateApproval)
+			ng.Post("/approvals/auto", nodeAPI.CreateAutoApproval)
 			ng.Get("/approvals/{id}", nodeAPI.GetApproval)
 			// 运行中情报：节点轮询拉取操作员提交的情报
 			ng.Get("/intel", nodeAPI.NodeIntel)

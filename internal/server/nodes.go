@@ -316,6 +316,8 @@ func (n *NodeAPI) Poll(w http.ResponseWriter, r *http.Request) {
 	// HITL 审批名单下发（节点 agent 执行前拦截；空数组=无审批）
 	var approvalsRequire []string
 	_ = json.Unmarshal([]byte(store.GetSetting(n.DB, "approvals_require")), &approvalsRequire)
+	var approvalRules []tools.ApprovalRule
+	_ = json.Unmarshal([]byte(store.GetSetting(n.DB, "approvals_rules")), &approvalRules)
 	if approvalsRequire == nil {
 		approvalsRequire = []string{}
 	}
@@ -397,7 +399,8 @@ func (n *NodeAPI) Poll(w http.ResponseWriter, r *http.Request) {
 
 	jout(w, 200, map[string]any{"task": t, "project": p, "llm": json.RawMessage(llmCfg),
 		"knowledge": knowledgeBlock, "approvals_require": approvalsRequire,
-		"intel": intel, "skills": skillsBlock, "mcp": mcpServers,
+		"approval_rules": approvalRules,
+		"intel":          intel, "skills": skillsBlock, "mcp": mcpServers,
 		"agent":            map[string]any{"prompt": agentPrompt, "max_steps": agentMaxSteps},
 		"fofa":             map[string]any{"email": fofaEmail, "key": fofaKey},
 		"github_token":     store.GetSetting(n.DB, "github_token"),
@@ -839,9 +842,11 @@ func (n *NodeAPI) CreateApproval(w http.ResponseWriter, r *http.Request) {
 	if len(req.Reason) > 2000 {
 		req.Reason = req.Reason[:2000]
 	}
-	res, err := n.DB.Exec(`INSERT INTO approvals(task_id,project_id,tool,args,reason,status,created_at)
-		VALUES(?,?,?,?,?,'pending',?)`,
-		req.TaskID, req.ProjectID, req.Tool, string(argsJSON), req.Reason, store.Now())
+	// 风险分级服务端现算（不信任传输值——风险只影响展示排序，仍保持确定性）
+	res, err := n.DB.Exec(`INSERT INTO approvals(task_id,project_id,tool,args,reason,status,risk,decision_source,created_at)
+		VALUES(?,?,?,?,?,'pending',?,'human',?)`,
+		req.TaskID, req.ProjectID, req.Tool, string(argsJSON), req.Reason,
+		tools.RiskScore(req.Tool, req.Args), store.Now())
 	if err != nil {
 		jerr(w, 500, err.Error())
 		return
@@ -877,6 +882,44 @@ func (n *NodeAPI) GetApproval(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	jout(w, 200, map[string]any{"status": status})
+}
+
+// CreateAutoApproval: POST /api/nodes/approvals/auto — 规则自动裁决（allow/deny）
+// 的审计落库。fire-and-forget：节点侧发完即忘，这里只做留痕（status 已决、
+// decision_source=rule、decided_by=rule:<name>），不发布 pending 事件。
+func (n *NodeAPI) CreateAutoApproval(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		TaskID    int64          `json:"task_id"`
+		ProjectID int64          `json:"project_id"`
+		Tool      string         `json:"tool"`
+		Args      map[string]any `json:"args"`
+		Action    string         `json:"action"` // approved | denied
+		Rule      string         `json:"rule"`
+		Risk      string         `json:"risk"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Tool == "" || req.TaskID == 0 {
+		jerr(w, 422, "task_id/tool 必填")
+		return
+	}
+	if req.Action != "approved" && req.Action != "denied" {
+		jerr(w, 422, "action 必须是 approved/denied")
+		return
+	}
+	if req.Rule == "" {
+		req.Rule = "unnamed"
+	}
+	argsJSON, _ := json.Marshal(req.Args)
+	if req.Args == nil {
+		argsJSON = []byte("{}")
+	}
+	if _, err := n.DB.Exec(`INSERT INTO approvals(task_id,project_id,tool,args,reason,status,decided_by,risk,decision_source,created_at,decided_at)
+		VALUES(?,?,?,?,?,'rule 自动裁决',?,?,?,?)`,
+		req.TaskID, req.ProjectID, req.Tool, string(argsJSON),
+		"规则 "+req.Rule, req.Action, "rule:"+req.Rule, req.Risk, "rule", store.Now(), store.Now()); err != nil {
+		jerr(w, 500, err.Error())
+		return
+	}
+	jout(w, 200, map[string]any{"ok": true})
 }
 
 // ReportResult: POST /api/nodes/result — 节点执行完毕回传 findings/assets/logs/traffic。

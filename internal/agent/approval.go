@@ -1,10 +1,17 @@
 package agent
 
-// approval.go: HITL 审批门（移植自蓝本 agent.py _exec_tool 526-534 + core/approvals.py）。
-// approvals.require 名单内的工具执行前先经 ApprovalGate 请求人工批准：
-// 拒绝/超时返回 BLOCKED，模型换思路或收尾。名单由 server 经 Poll 下发
-// （Extra["approvals_require"]），门实现由节点注入（Extra["approval_gate"]，
-// 经 server HTTP 写 pending 并轮询决定，见 cmd/argus-node/approval.go）。
+// approval.go: HITL 审批门（蓝本 agent.py _exec_tool + core/approvals.py，本轮
+// 升级为规则感知版——参考 ARTEX approval-gate 工程化语义）。
+//
+// 三层裁决，每层都有归因（decision_source）：
+//  1. 规则 allow/deny（rule:<name>）：settings approvals.rules 随 Poll 下发，
+//     argv_prefix 只匹配单一简单命令——前缀授权不能被管道/包装命令继承；
+//  2. 规则 ask 或「approvals.require 名单命中」：人工门（human），节点经
+//     server HTTP 写 pending 并轮询决定；
+//  3. 都不命中：放行（无审计行——没配置审批的调用不落库）。
+//
+// 自动裁决（规则层）fire-and-forget 落审计行（Extra["approval_auto_record"]，
+// 节点注入；不可达时只丢审计不阻断执行）。门未接线时 fail-closed。
 
 import (
 	"context"
@@ -36,11 +43,55 @@ func approvalRequire(tc *tools.Context) map[string]bool {
 	return m
 }
 
-// checkApproval 审批门检查：命中名单 → 请求人工决定。
+// approvalRules 解析规则（Extra["approval_rules"]，settings approvals.rules）。
+func approvalRules(tc *tools.Context) []tools.ApprovalRule {
+	if tc == nil || tc.Extra == nil {
+		return nil
+	}
+	rules, _ := tc.Extra["approval_rules"].([]tools.ApprovalRule)
+	return rules
+}
+
+// checkApproval 审批门检查：规则 → 名单 → 人工门。
 // 返回 (BLOCKED 消息, true) 表示拦截；(空, false) 放行。
 func (a *Agent) checkApproval(ctx context.Context, call llm.ToolCall, args map[string]any) (string, bool) {
 	require := approvalRequire(a.ctx)
-	if require == nil || !require[call.Function.Name] {
+	rules := approvalRules(a.ctx)
+	if require == nil && len(rules) == 0 {
+		return "", false // 未配置任何审批
+	}
+
+	recordAuto, _ := a.ctx.Extra["approval_auto_record"].(func(string, map[string]any, string, string, string))
+	risk := tools.RiskScore(call.Function.Name, args)
+
+	// 第一层：规则（按配置顺序，首条命中即裁决）
+	if rule, ok := tools.EvaluateApprovalRules(rules, call.Function.Name, args); ok {
+		switch rule.Action {
+		case "deny":
+			if a.ctx.Reporter != nil {
+				a.ctx.Reporter.Log(ctx, "agent", a.opts.Stage, fmt.Sprintf(
+					"⛔ %s 命中审批规则「%s」→ 拒绝（risk=%s）", call.Function.Name, rule.Name, risk))
+			}
+			if recordAuto != nil {
+				recordAuto(call.Function.Name, args, "denied", rule.Name, risk)
+			}
+			return blockedMsg("命中审批规则 " + rule.Name + "（deny）"), true
+		case "allow":
+			if a.ctx.Reporter != nil {
+				a.ctx.Reporter.Log(ctx, "agent", a.opts.Stage, fmt.Sprintf(
+					"✅ %s 命中审批规则「%s」→ 放行（risk=%s）", call.Function.Name, rule.Name, risk))
+			}
+			if recordAuto != nil {
+				recordAuto(call.Function.Name, args, "approved", rule.Name, risk)
+			}
+			return "", false
+			// ask：落到人工门
+		}
+	}
+
+	// 第二层：名单命中（或规则 ask）→ 人工门
+	inList := require != nil && require[call.Function.Name]
+	if !inList {
 		return "", false
 	}
 	gate, _ := a.ctx.Extra["approval_gate"].(ApprovalGate)
@@ -64,7 +115,7 @@ func (a *Agent) checkApproval(ctx context.Context, call llm.ToolCall, args map[s
 	}
 	if a.ctx.Reporter != nil {
 		a.ctx.Reporter.Log(ctx, "agent", a.opts.Stage,
-			fmt.Sprintf("⛔ 调用 %s 需人工审批（等待决定中）", call.Function.Name))
+			fmt.Sprintf("⛔ 调用 %s 需人工审批（等待决定中，risk=%s）", call.Function.Name, risk))
 	}
 	if gate.Request(ctx, call.Function.Name, args, purpose) {
 		if a.ctx.Reporter != nil {

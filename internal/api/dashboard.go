@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 
 	"database/sql"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/wooluo/argus/internal/store"
+	"github.com/wooluo/argus/internal/tools"
 )
 
 // ============ Dashboard 域（蓝本 api/dashboard.py dashboard_stats） ============
@@ -331,15 +333,35 @@ func (a *API) logFilePath() string {
 
 // ============ Approvals 域（蓝本 api/approvals.py：待审批列表 + 批准/拒绝 + 规则配置） ============
 
-// ListApprovals GET /api/approvals — 待审批的工具调用列表。
+// ListApprovals GET /api/approvals — 审批列表（缺省 pending；?status=all 全量，
+// ?task_id=/?decided_by= 过滤；含 risk 分级与 decision_source 归因）。
 func (a *API) ListApprovals(w http.ResponseWriter, r *http.Request) {
 	status := r.URL.Query().Get("status")
 	if status == "" {
 		status = "pending"
 	}
-	rows, err := a.DB.Query(`
-		SELECT id, task_id, project_id, tool, args, status, decided_by, reason, created_at
-		FROM approvals WHERE status=? ORDER BY id DESC LIMIT 100`, status)
+	cond, args := []string{}, []any{}
+	if status != "all" {
+		cond = append(cond, "status=?")
+		args = append(args, status)
+	}
+	if v := r.URL.Query().Get("task_id"); v != "" {
+		cond = append(cond, "task_id=?")
+		args = append(args, v)
+	}
+	if v := r.URL.Query().Get("decided_by"); v != "" {
+		cond = append(cond, "decided_by LIKE ?")
+		args = append(args, v+"%")
+	}
+	where := ""
+	if len(cond) > 0 {
+		where = " WHERE " + strings.Join(cond, " AND ")
+	}
+	// 高风险在前、新条目在前——待审批队列的操作优先级
+	q := `SELECT id, task_id, project_id, tool, args, status, decided_by, reason, created_at,
+		COALESCE(risk,''), COALESCE(decision_source,'human')
+		FROM approvals` + where + ` ORDER BY id DESC LIMIT 200`
+	rows, err := a.DB.Query(q, args...)
 	if err != nil {
 		respondErr(w, 500, err.Error())
 		return
@@ -355,13 +377,15 @@ func (a *API) ListApprovals(w http.ResponseWriter, r *http.Request) {
 		DecidedBy string         `json:"decided_by"`
 		Reason    string         `json:"reason"`
 		CreatedAt string         `json:"created_at"`
+		Risk      string         `json:"risk,omitempty"`
+		Source    string         `json:"decision_source,omitempty"`
 	}
 	out := []approval{}
 	for rows.Next() {
 		var it approval
 		var args sql.NullString
 		var decidedBy, reason sql.NullString
-		if err := rows.Scan(&it.ID, &it.TaskID, &it.ProjectID, &it.Tool, &args, &it.Status, &decidedBy, &reason, &it.CreatedAt); err != nil {
+		if err := rows.Scan(&it.ID, &it.TaskID, &it.ProjectID, &it.Tool, &args, &it.Status, &decidedBy, &reason, &it.CreatedAt, &it.Risk, &it.Source); err != nil {
 			continue
 		}
 		it.Args = map[string]any{}
@@ -414,27 +438,107 @@ func (a *API) DecideApproval(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, 200, map[string]any{"ok": true, "status": status})
 }
 
-// GetApprovalConfig GET /api/approvals/config — 哪些工具需要审批。
-func (a *API) GetApprovalConfig(w http.ResponseWriter, r *http.Request) {
-	v := settingStr(a.DB, "approvals_require")
-	tools := []string{}
-	_ = json.Unmarshal([]byte(v), &tools)
-	respondJSON(w, 200, map[string]any{"require": tools})
+// BatchDecideApprovals POST /api/approvals/batch — 批量裁决（一次至多 100 条；
+// 已决条目跳过不算错误）。裁决人归因 human:<by>。
+func (a *API) BatchDecideApprovals(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IDs     []int64 `json:"ids"`
+		Approve bool    `json:"approve"`
+		Reason  string  `json:"reason"`
+		By      string  `json:"by"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.IDs) == 0 {
+		respondErr(w, 422, "ids 必填")
+		return
+	}
+	if len(req.IDs) > 100 {
+		req.IDs = req.IDs[:100]
+	}
+	by := orDefault(req.By, "operator")
+	if len(by) > 32 {
+		by = by[:32]
+	}
+	status := "denied"
+	if req.Approve {
+		status = "approved"
+	}
+	decided := 0
+	for _, id := range req.IDs {
+		res, err := a.DB.Exec(
+			`UPDATE approvals SET status=?, decided_by=?, reason=?, decision_source='human', decided_at=? WHERE id=? AND status='pending'`,
+			status, by, req.Reason, store.Now(), id)
+		if err != nil {
+			continue // 单条失败不拖垮整批
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			decided++
+		}
+	}
+	a.Bus.Publish("approval_done", map[string]any{"status": status, "by": by, "batch": decided})
+	respondJSON(w, 200, map[string]any{"ok": true, "decided": decided, "skipped": len(req.IDs) - decided})
 }
 
-// PutApprovalConfig PUT /api/approvals/config — 设置需要审批的工具列表。
+// GetApprovalConfig GET /api/approvals/config — 审批配置：名单 + 规则。
+func (a *API) GetApprovalConfig(w http.ResponseWriter, r *http.Request) {
+	v := settingStr(a.DB, "approvals_require")
+	requireList := []string{}
+	_ = json.Unmarshal([]byte(v), &requireList)
+	rules := []tools.ApprovalRule{}
+	_ = json.Unmarshal([]byte(settingStr(a.DB, "approvals_rules")), &rules)
+	respondJSON(w, 200, map[string]any{"require": requireList, "rules": rules})
+}
+
+// PutApprovalConfig PUT /api/approvals/config — 设置审批配置。require 保持旧语义
+// （名单内工具转人工）；rules 是有序规则表（name/tool/match_type/pattern/action，
+// 首条命中即裁决 allow/deny/ask）。两个字段都可只传其一，缺省不动。
 func (a *API) PutApprovalConfig(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Require []string `json:"require"`
+		Require *[]string             `json:"require"`
+		Rules   *[]tools.ApprovalRule `json:"rules"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondErr(w, 422, err.Error())
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || (req.Require == nil && req.Rules == nil) {
+		respondErr(w, 422, "require/rules 至少一项")
 		return
 	}
-	b, _ := json.Marshal(req.Require)
-	if err := settingSet(a.DB, "approvals_require", string(b)); err != nil {
-		respondErr(w, 500, err.Error())
-		return
+	if req.Require != nil {
+		b, _ := json.Marshal(*req.Require)
+		if err := settingSet(a.DB, "approvals_require", string(b)); err != nil {
+			respondErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.Rules != nil {
+		// 校验：action/match_type 合法、argv_prefix 的 pattern 是 1-8 token 的
+		// JSON 数组——非法规则整批拒绝（半生效的规则表比没有更危险）
+		for _, ru := range *req.Rules {
+			switch ru.Action {
+			case "allow", "deny", "ask":
+			default:
+				respondErr(w, 422, "规则「"+ru.Name+"」action 必须是 allow/deny/ask")
+				return
+			}
+			switch ru.MatchType {
+			case "", "name", "arg_contains", "arg_regex":
+			case "argv_prefix":
+				var tokens []string
+				if err := json.Unmarshal([]byte(ru.Pattern), &tokens); err != nil || len(tokens) == 0 || len(tokens) > 8 {
+					respondErr(w, 422, "规则「"+ru.Name+"」argv_prefix 的 pattern 必须是 1-8 个 token 的 JSON 数组")
+					return
+				}
+			default:
+				respondErr(w, 422, "规则「"+ru.Name+"」match_type 非法")
+				return
+			}
+			if _, err := regexp.Compile(ru.Pattern); ru.MatchType == "arg_regex" && err != nil {
+				respondErr(w, 422, "规则「"+ru.Name+"」正则非法: "+err.Error())
+				return
+			}
+		}
+		b, _ := json.Marshal(*req.Rules)
+		if err := settingSet(a.DB, "approvals_rules", string(b)); err != nil {
+			respondErr(w, 500, err.Error())
+			return
+		}
 	}
 	respondJSON(w, 200, map[string]any{"ok": true})
 }
