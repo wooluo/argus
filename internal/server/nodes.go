@@ -452,7 +452,7 @@ func limitBool(db *sql.DB, key string, def bool) bool {
 	return def
 }
 
-// pollLimits 读 settings.limits 里的数值限速项。没有配置时返回 nil，
+// pollLimits 读 settings.limits 里的数值限速项与噪音档位。全空时返回 nil，
 // 节点收到 nil 即不限速，沿用原有的工具内建退避。
 func pollLimits(db *sql.DB) *tools.Limits {
 	var raw map[string]any
@@ -467,7 +467,13 @@ func pollLimits(db *sql.DB) *tools.Limits {
 	if v, ok := raw["max_concurrency"].(float64); ok && v > 0 {
 		l.MaxConcurrency = int(v)
 	}
-	if l.RequestRate <= 0 && l.MaxConcurrency <= 0 {
+	if p, ok := raw["noise_profile"].(string); ok {
+		switch p {
+		case "quiet", "balanced", "aggressive":
+			l.NoiseProfile = p
+		}
+	}
+	if l.RequestRate <= 0 && l.MaxConcurrency <= 0 && l.NoiseProfile == "" {
 		return nil
 	}
 	return l

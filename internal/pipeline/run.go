@@ -398,9 +398,9 @@ func orDefault(s, def string) string {
 }
 
 // contextBlocks 两种模式共用的任务书上下文块：项目情报、知识库索引、Skills、
-// 断点续测成果。原先只有自主模式拼这些块——阶段模式的漏洞扫描阶段目标里
-// 写着「若操作员情报提供了登录凭据：先 web_login」，凭据却不在任务书里。
-func contextBlocks(b Brief) (intelBlock, knowledgeBlock, skillsBlock, continueBlock string) {
+// 断点续测成果、噪音档位。原先只有自主模式拼这些块——阶段模式的漏洞扫描阶段
+// 目标里写着「若操作员情报提供了登录凭据：先 web_login」，凭据却不在任务书里。
+func contextBlocks(b Brief) (intelBlock, knowledgeBlock, skillsBlock, continueBlock, noiseBlk string) {
 	var lines []string
 	for _, s := range b.Intel {
 		if s = strings.TrimSpace(s); s == "" {
@@ -422,7 +422,44 @@ func contextBlocks(b Brief) (intelBlock, knowledgeBlock, skillsBlock, continueBl
 		continueBlock = "## 断点续测：上一轮任务已完成的成果（勿重复，直接从缺口继续）\n" +
 			b.ContinueSummary + "\n"
 	}
+	noiseBlk = noiseBlock(b.Limits)
 	return
+}
+
+// noiseBlkLabels 噪音档位的中文名（任务书展示）。
+var noiseBlkLabels = map[string]string{
+	"quiet": "quiet（安静）", "balanced": "balanced（平衡）", "aggressive": "aggressive（激进）",
+}
+
+// noiseBlock 噪音档位任务书块（档位启用才注入；代码所有，提示词覆写挤不掉——
+// ARTEX low-and-slow guidance 语义）：自研 HTTP 工具已被平台按档位限速，外部
+// 扫描器必须自带限速参数才守得住档位。
+func noiseBlock(l *tools.Limits) string {
+	if l == nil {
+		return ""
+	}
+	if _, ok := l.DedupTTL(); !ok {
+		return "" // 档位未启用
+	}
+	eff := l.Effective()
+	label, ok := noiseBlkLabels[l.NoiseProfile]
+	if !ok {
+		label = l.NoiseProfile
+	}
+	return fmt.Sprintf(
+		"## 噪音档位（平台硬约束，不可协商）\n"+
+			"当前档位 %s：每目标 ≤ %.0f 请求/秒、并发 ≤ %d；重复 GET 由平台去重不再重发。"+
+			"自研 HTTP 工具已按此限速，外部扫描器必须自带限速参数：\n"+
+			"- nmap：加 -T2 --max-rate %.0f\n"+
+			"- nuclei：加 -rl %.0f\n"+
+			"- httpx / katana：加 -rate-limit %.0f\n"+
+			"- ffuf：加 -rate %.0f\n"+
+			"- dalfox：加 --rate %.0f\n"+
+			"- sqlmap：加 --delay %.2f --threads 1\n"+
+			"无限速旗标的工具（curl 等）用循环 sleep 控制节奏。超速请求会触发目标限流/WAF 拦截并拖慢整个任务的节奏。\n",
+		label, eff.RequestRate, eff.MaxConcurrency,
+		eff.RequestRate, eff.RequestRate, eff.RequestRate, eff.RequestRate, eff.RequestRate,
+		1/eff.RequestRate)
 }
 
 // cutBytes 按字节上限截断，退到字符边界（不切出半个汉字）。

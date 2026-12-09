@@ -24,6 +24,12 @@ import (
 type Limits struct {
 	RequestRate    float64 `json:"request_rate"`    // 每秒请求数（每目标）；<=0 取默认
 	MaxConcurrency int     `json:"max_concurrency"` // 同时在途的请求数（每目标）；<=0 取默认
+	// NoiseProfile 命名噪音档位（ARTEX noise profile 语义）：quiet / balanced /
+	// aggressive。档位是「速率+并发+GET 去重 TTL」的预设包，**优先于数值字段**——
+	// settings 的 limits 会被默认值预填 20/10，数值与「显式细调」无法区分，
+	// 而档位一定是后来的显式选择，以它为准（要细调就清空档位只留数值）。
+	// 空=未启用，沿用 request_rate / max_concurrency。
+	NoiseProfile string `json:"noise_profile"`
 }
 
 // 缺省值与设置页 limits 的默认值一致。
@@ -32,7 +38,24 @@ const (
 	DefaultMaxConcurrency = 10
 )
 
+// noiseProfiles 档位预设（ARTEX 口径）：每目标速率 / 在途并发 / GET 去重 TTL。
+var noiseProfiles = map[string]struct {
+	rate float64
+	conc int
+	ttl  time.Duration
+}{
+	"quiet":      {rate: 2, conc: 1, ttl: 60 * time.Second},
+	"balanced":   {rate: 5, conc: 2, ttl: 30 * time.Second},
+	"aggressive": {rate: 20, conc: 4, ttl: 10 * time.Second},
+}
+
 func (l Limits) withDefaults() Limits {
+	if p, ok := noiseProfiles[l.NoiseProfile]; ok {
+		// 档位优先于数值字段（见 NoiseProfile 字段注释）
+		l.RequestRate = p.rate
+		l.MaxConcurrency = p.conc
+		return l
+	}
 	if l.RequestRate <= 0 {
 		l.RequestRate = DefaultRequestRate
 	}
@@ -41,6 +64,17 @@ func (l Limits) withDefaults() Limits {
 	}
 	return l
 }
+
+// DedupTTL 当前配置的 GET 去重缓存 TTL；未启用档位返回 (0, false)。
+func (l Limits) DedupTTL() (time.Duration, bool) {
+	if p, ok := noiseProfiles[l.NoiseProfile]; ok {
+		return p.ttl, true
+	}
+	return 0, false
+}
+
+// Effective 应用档位与缺省后的实际限速参数（任务书噪音块展示用）。
+func (l Limits) Effective() Limits { return l.withDefaults() }
 
 // Throttle 按 host 分桶的限速器：桶内并发上限 + 令牌间隔 + AIMD。
 type Throttle struct {
@@ -165,6 +199,53 @@ func (t *Throttle) Factor(host string) float64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.factor
+}
+
+// ---------- GET 去重缓存（噪音档位的一部分） ----------
+
+// dedupEntry 一条缓存响应（不含响应头——去重命中合成标注头，见 doRequest）。
+type dedupEntry struct {
+	at     time.Time
+	status int
+	body   string
+	final  string
+}
+
+const dedupCap = 64 // 容量上限：批量探测场景 64 个近期 GET 足够，超了整体清空
+
+// dedupGet TTL 内的缓存命中；过期条目顺手清除。
+func (tc *Context) dedupGet(key string, ttl time.Duration) (dedupEntry, bool) {
+	tc.dedupMu.Lock()
+	defer tc.dedupMu.Unlock()
+	e, ok := tc.dedup[key]
+	if !ok {
+		return dedupEntry{}, false
+	}
+	if time.Since(e.at) > ttl {
+		delete(tc.dedup, key)
+		return dedupEntry{}, false
+	}
+	return e, true
+}
+
+// dedupPut 写入缓存；满时先清过期、仍满整体清空（简单粗暴，重建成本可忽略）。
+func (tc *Context) dedupPut(key string, status int, body, final string) {
+	tc.dedupMu.Lock()
+	defer tc.dedupMu.Unlock()
+	if tc.dedup == nil {
+		tc.dedup = map[string]dedupEntry{}
+	}
+	if len(tc.dedup) >= dedupCap {
+		for k, e := range tc.dedup {
+			if time.Since(e.at) > time.Minute {
+				delete(tc.dedup, k)
+			}
+		}
+		if len(tc.dedup) >= dedupCap {
+			tc.dedup = map[string]dedupEntry{}
+		}
+	}
+	tc.dedup[key] = dedupEntry{at: time.Now(), status: status, body: body, final: final}
 }
 
 // ---------- 拦截识别 ----------

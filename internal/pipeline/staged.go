@@ -135,11 +135,11 @@ func stagedBrief(stage string, b Brief, rep *memReporter, tb timeBudget) string 
 		rulesLine = "\n## 项目说明 / 测试规范（委托方要求，必须遵守并优先应用）\n" + d + "\n"
 	}
 
-	// 项目情报 / 知识库索引 / Skills / 断点续测：与自主模式同一份（凭据与知识
-	// 不再只在自主模式可见）
-	intelBlock, knowledgeBlock, skillsBlock, continueBlock := contextBlocks(b)
+	// 项目情报 / 知识库索引 / Skills / 断点续测 / 噪音档位：与自主模式同一份
+	//（凭据与知识不再只在自主模式可见）
+	intelBlock, knowledgeBlock, skillsBlock, continueBlock, noiseBlk := contextBlocks(b)
 	common := "\n\n项目名称: " + b.ProjectName + "\n授权范围: " + scopeDesc + "\n" +
-		rulesLine + intelBlock + continueBlock + knowledgeBlock + skillsBlock + tb.line() +
+		rulesLine + intelBlock + continueBlock + knowledgeBlock + skillsBlock + noiseBlk + tb.line() +
 		"\n" + scopeBrief + "\n\n" + dataSummary(rep) + "\n"
 
 	goals := map[string]string{

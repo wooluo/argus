@@ -344,7 +344,7 @@ func verifyBrief(b Brief, m Result, idx []int) string {
 	var sb strings.Builder
 	sb.WriteString("# 独立核验任务书\n\n执行者报告了下列漏洞。请逐条复核，并用 update_finding 写回结论。\n\n")
 	fmt.Fprintf(&sb, "授权范围：%s\n", scopeDescOf(b))
-	intelBlock, knowledgeBlock, _, _ := contextBlocks(b)
+	intelBlock, knowledgeBlock, _, _, _ := contextBlocks(b)
 	sb.WriteString(intelBlock) // 凭据：复核认证后的问题时可能需要登录
 	sb.WriteString(knowledgeBlock)
 

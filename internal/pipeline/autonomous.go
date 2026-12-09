@@ -107,14 +107,14 @@ func autonomousBrief(b Brief, tb timeBudget) (system, brief string) {
 		}
 		rulesBlock = "## 项目说明 / 测试规范（委托方要求，必须遵守并优先应用）\n" + d + "\n"
 	}
-	// 项目情报 / 知识库索引 / Skills / 断点续测——与阶段模式共用（contextBlocks）
-	intelBlock, knowledgeBlock, skillsBlock, continueBlock := contextBlocks(b)
+	// 项目情报 / 知识库索引 / Skills / 断点续测 / 噪音档位——与阶段模式共用（contextBlocks）
+	intelBlock, knowledgeBlock, skillsBlock, continueBlock, noiseBlk := contextBlocks(b)
 
 	brief = `# 渗透测试任务书
 
 ## 目标
 对以下授权范围完成系统性的渗透测试，找到真实存在的问题并给出专业报告。
-` + rulesBlock + intelBlock + continueBlock + knowledgeBlock + skillsBlock + `
+` + rulesBlock + intelBlock + continueBlock + knowledgeBlock + skillsBlock + noiseBlk + `
 ## 环境情报（供参考，不是步骤指令）
 ` + strings.Join(envLines, "\n") + `
 - 会话工具：web_login 可登录站点（自动处理表单/CSRF），http_fetch 带会话访问任意页面——有凭据时优先登录并系统测试认证后的每个功能模块

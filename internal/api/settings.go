@@ -166,6 +166,7 @@ func limitsOrDefault(saved map[string]any) map[string]any {
 		"tool_timeout":      300,  // 单次外部工具超时(秒)
 		"max_concurrency":   10,   // 自研模块并发
 		"request_rate":      20,   // 每秒最大请求数(自研模块)
+		"noise_profile":     "",   // 噪音档位：quiet/balanced/aggressive（空=不启用）
 		"max_task_minutes":  360,  // 单任务运行时长上限（看门狗到点代停；0=关闭）
 		"autonomous_verify": true, // 自主模式收工后由独立核验者复核发现
 	}

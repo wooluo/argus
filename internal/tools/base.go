@@ -159,6 +159,12 @@ type Context struct {
 	// 逐字证据校验的数据源，见 finding_fp.go。
 	respMu   sync.Mutex
 	respRing []respRecord
+
+	// dedup GET 去重缓存（噪音档位启用时，逻辑见 throttle.go）：TTL 内的重复
+	// GET/HEAD 直接回缓存，不再消耗目标速率配额。并发安全（http_alive 等
+	// 批量工具并发走 doRequest）。
+	dedupMu sync.Mutex
+	dedup   map[string]dedupEntry
 }
 
 // Tool 内置工具接口。
@@ -193,6 +199,26 @@ func (tc *Context) DoRequest(ctx context.Context, method, rawURL, body string, h
 // http_alive/dir_brute 只要标题/长度，20KB/1MB 足够，不必拉满 4MB）与响应头
 // （存活探测要读 Server 头）。
 func (tc *Context) doRequest(ctx context.Context, method, rawURL, body string, headers map[string]string, follow bool, readLimit int64) (int, string, string, *BlockInfo, http.Header, error) {
+	// GET 去重缓存（噪音档位启用时）：TTL 内的重复 GET/HEAD 直接回缓存，
+	// 不再消耗目标速率配额；命中经 X-Argus-Dedup 合成响应头标注——不改写
+	// 响应体，工具侧的 JSON 解析不受影响
+	dedupKey := ""
+	var dedupTTL time.Duration
+	if tc.Limits != nil {
+		if ttl, ok := tc.Limits.DedupTTL(); ok && body == "" {
+			switch strings.ToUpper(method) {
+			case "GET", "HEAD":
+				dedupKey, dedupTTL = strings.ToUpper(method)+"|"+rawURL, ttl
+			}
+		}
+	}
+	if dedupKey != "" {
+		if e, hit := tc.dedupGet(dedupKey, dedupTTL); hit {
+			hdr := http.Header{}
+			hdr.Set("X-Argus-Dedup", fmt.Sprintf("hit; age=%.0fs", time.Since(e.at).Seconds()))
+			return e.status, e.body, e.final, nil, hdr, nil
+		}
+	}
 	// 限速按目标 host 分桶：先解析 host（解析失败按 default 桶兜底）
 	throttleHost := ""
 	if u, perr := url.Parse(rawURL); perr == nil {
@@ -273,6 +299,10 @@ func (tc *Context) doRequest(ctx context.Context, method, rawURL, body string, h
 		tc.throttle.Penalize(throttleHost, block.Kind)
 	} else if tc.throttle != nil {
 		tc.throttle.okRequest(throttleHost)
+	}
+	// 写入去重缓存：被拦截的响应不缓存（退避后重试拿到的才是当前真值）
+	if dedupKey != "" && block == nil {
+		tc.dedupPut(dedupKey, status, respBody, finalURL)
 	}
 	return status, respBody, finalURL, block, resp.Header, nil
 }
