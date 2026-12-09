@@ -64,12 +64,11 @@ var STAGE_TOOLS = map[string][]string{
 		"report_finding", "finding_step", "payload_search", "exploitdb_fetch",
 		"kali_exec", "kali_install", "run_script", "knowledge_save",
 		"knowledge_search", "msf_search", "github_search", "github_fetch",
-		"exploitdb_search", "poc_intel", "record_fact", "submit_intent", "graph_overview"},
+		"exploitdb_search", "record_fact", "submit_intent", "graph_overview"},
 	"verify": {"web_login", "http_fetch", "http_alive", "update_finding",
 		"dnslog_check", "dnslog_payload", "report_finding", "finding_step",
 		"payload_search", "exploitdb_fetch", "kali_exec", "kali_install",
 		"run_script", "knowledge_save", "knowledge_search", "knowledge_get", "msf_search",
-		"github_search", "github_fetch", "exploitdb_search", "poc_intel",
-		"record_fact", "submit_intent", "graph_overview", "skill_get"},
+		"github_search", "github_fetch", "exploitdb_search", "record_fact", "submit_intent", "graph_overview", "skill_get"},
 	"hunt": nil, // 全量（All()）
 }
