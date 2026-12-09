@@ -267,14 +267,16 @@
       sel = el; el.classList.add('sel');
       var n = null;
       nodes.forEach(function(x){ if (x.id === id) n = x; });
-      pbody.innerHTML = '<span class="x" data-ref="x">✕</span>' +
+      // 关闭钮只在面板模板里有一只（data-ref="px"，mount 时已绑事件）——
+      // 这里不再往正文注入第二只：旧代码注入的 ✕ 没绑事件，是死按钮，
+      // 且 querySelector('.x') 取到的是外层那只，注入纯属重复
+      pbody.innerHTML =
         '<h2 style="color:' + (KIND_COLOR[n.kind]||'#64748b') + '">' + esc(n.title) + '</h2>' +
         '<div class="kv"><b>类型</b>' + (KIND_NAME[n.kind]||n.kind) + '</div>' +
         '<div class="kv"><b>状态</b>' + (n.status||'-') + '</div>' +
         (n.ref ? '<div class="kv"><b>发现</b>#' + n.ref + '（发现页可查）</div>' : '') +
         (n.priority ? '<div class="kv"><b>优先级</b>' + n.priority + '</div>' : '') +
         '<pre>' + esc(n.detail||'') + '</pre>';
-      panel.querySelector('.x').onclick = function(){ panel.classList.remove('show'); };
       panel.classList.add('show');
     }
 
