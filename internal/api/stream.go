@@ -12,8 +12,7 @@ type sseBus interface {
 
 // GetStream GET /api/stream —— SSE 实时事件流，复用 events.Bus.ServeSSE：
 // text/event-stream + Flusher、?event= 过滤、15s 心跳保活、客户端断开即退出。
-// TODO: 蓝本还有按任务过滤的 /api/stream/{task_id}（校验任务存在后单任务推送），
-// 当前 Go 总线按事件名过滤，无按 task_id 订阅；需要时给 events.Bus 加过滤再补。
+// 按任务过滤的 /api/stream/{task_id} 在 router.go 直接挂 events.Bus.ServeSSETask。
 func (a *API) GetStream(w http.ResponseWriter, r *http.Request) {
 	sb, ok := a.Bus.(sseBus)
 	if !ok {

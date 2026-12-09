@@ -1,6 +1,6 @@
 # Argus 多阶段构建：Go 编译 → 极简运行镜像（前端 dist 已内嵌二进制）。
 # 用法：docker build -t argus . && docker run -p 7887:7887 -v argus-data:/data argus
-FROM golang:1.24-alpine AS build
+FROM golang:1.26-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
